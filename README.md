@@ -514,6 +514,12 @@ of it newer than its last commit; that is where `ai-issue-prompt` and
 holds no slot either: it has stopped, most likely on a question for you, and
 another is started beside it.  `ai-idle` lists those.
 
+Nothing is started while memory is short: once 50% of it is in use (`--mem`,
+`AI_AUTO_MEM`), a pass starts nothing more.  `ai-auto --stop` ends every agent
+it started, keeping their worktrees and conversations, and lists them in
+`~/.cache/ai-auto.paused`; later passes resume those first, as memory allows,
+with `claude --continue`, and drop the ones that finished meanwhile.
+
 Issues are taken newest first (`--oldest` for the other way) from the ones
 `claude-issue` would offer, less any that are not a single task: a task list of
 two or more items, a bullet list of other issues, a title or label saying

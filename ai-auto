@@ -38,11 +38,24 @@
 #
 # Starting alternates between the repositories so each gets a turn.
 #
+# Nothing is started while the computer is short of memory: once --mem per
+# cent of it is in use (50 by default), a pass starts nothing more.  --stop
+# ends every agent ai-auto has started, to give the memory back; their
+# worktrees, branches and conversations are kept, and each is listed in
+# AI_AUTO_PAUSED.  Those are picked up again first, before any new work, once
+# there is memory for them: claude-issue and claude-pr continue the
+# conversation already had in a worktree (claude --continue) rather than
+# start the job over.  One that has finished meanwhile is dropped.
+#
 # Usage: ai-auto [options]
 #   -i, --issues N     issue agents to keep at work (default 3)
 #   -p, --prs N        pull request agents to keep at work (default 3)
 #       --total        the limits are across all repositories (default: per repository)
 #       --idle MIN     an agent still for MIN minutes is idle (default 30)
+#       --mem PCT      start nothing once PCT per cent of memory is in use
+#                      (default 50; 100 for no limit)
+#       --stop         end the agents ai-auto started, to resume later; start
+#                      nothing
 #       --oldest       take the oldest issues and pull requests first
 #                      (default: newest first)
 #       --loop [MIN]   keep going, a pass every MIN minutes (default 15)
@@ -58,6 +71,9 @@
 #   AI_AUTO_SKIP_WORDS   regexp for a title or label meaning triage or tracking
 #   AI_AUTO_SKIP_LABELS  regexp for a label meaning not a task
 #   AI_AUTO_IDLE         default for --idle
+#   AI_AUTO_MEM          default for --mem
+#   AI_AUTO_PAUSED       agents --stop ended, to resume (default
+#                        ~/.cache/ai-auto.paused)
 #   AI_AUTO_LOG          log of what was started (default ~/.cache/ai-auto.log)
 #
 # Needs: the Emacs daemon (emacsclient), gh, jq, tmux, and ai-ask on PATH.
@@ -70,10 +86,11 @@ read -r -a REPOS <<<"${AI_AUTO_REPOS:-nlmixr2est rxode2 rxode2lincmt}"
 SKIP_WORDS=${AI_AUTO_SKIP_WORDS:-'triage|tracking|tracker|todo|to-do|roadmap|epic|\bmeta\b|umbrella|checklist|overview'}
 SKIP_LABELS=${AI_AUTO_SKIP_LABELS:-'question|discussion|wontfix|won.t fix|duplicate|invalid|on.hold|blocked|help wanted'}
 LOG=${AI_AUTO_LOG:-$HOME/.cache/ai-auto.log}
+PAUSED=${AI_AUTO_PAUSED:-$HOME/.cache/ai-auto.paused}
 AGENT=claude
 
 idle_limit=${AI_AUTO_IDLE:-30} max_issues=3 max_prs=3 per_repo=1 oldest=0 loop=0 interval=15
-pop=0 dry=0 status=0
+pop=0 dry=0 status=0 stop=0 mem_limit=${AI_AUTO_MEM:-50}
 
 die()  { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
 say()  { printf '%s\n' "$*"; }
@@ -86,6 +103,8 @@ while [ $# -gt 0 ]; do
         --total)      per_repo=0 ;;
         --per-repo)   per_repo=1 ;;
         --idle)       idle_limit=${2:?}; shift ;;
+        --mem)        mem_limit=${2:?}; shift ;;
+        --stop)       stop=1 ;;
         --oldest)     oldest=1 ;;
         --loop)       loop=1
                       if [[ ${2-} =~ ^[0-9]+$ ]]; then interval=$2; shift; fi ;;
@@ -97,7 +116,7 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-case $max_issues$max_prs$interval$idle_limit in *[!0-9]*) die "counts and minutes are whole numbers" ;; esac
+case $max_issues$max_prs$interval$idle_limit$mem_limit in *[!0-9]*) die "counts and minutes are whole numbers" ;; esac
 
 for cmd in gh jq tmux emacsclient; do
     command -v "$cmd" >/dev/null 2>&1 || die "$cmd is not installed"
@@ -214,9 +233,32 @@ survey_repo() {
         fi
     done < <(git -C "$root" worktree list --porcelain | sed -n 's/^worktree //p')
 
+    # Paused agents to resume, ahead of anything new: still open, not
+    # finished, and with no agent back at work on them.  The rest are done
+    # with, and dropped from the list.
+    local kind dir resume_issues= resume_prs=
+    while read -r -u 3 kind n dir; do
+        if ai_ask_agent_running "$dir"; then unpause "$repo" "$kind" "$n"; continue; fi
+        case $kind in
+            issue)
+                if [ -d "$dir" ] &&
+                   jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$issues" >/dev/null &&
+                   ! jq -e --arg re "^issue-$n(-part[0-9]+)?\$" \
+                        'any(.[]; .headRefName | test($re))' <<<"$heads" >/dev/null
+                then resume_issues+="$n"$'\t'"(resume)"$'\n'
+                else unpause "$repo" issue "$n"; fi ;;
+            pr)
+                if [ -d "$dir" ] &&
+                   jq -e --argjson n "$n" 'any(.[]; .number == $n and (.reviewed | not))' \
+                      <<<"$prs" >/dev/null
+                then resume_prs+="$n"$'\n'
+                else unpause "$repo" pr "$n"; fi ;;
+        esac
+    done 3< <(paused_in "$repo")
+
     # Issues to take.
     claims=$(ai_ask_issue_claims "$root" | cut -f1 | sort -u | jq -R 'tonumber? // empty' | jq -s .)
-    cand_issues[$repo]=$(
+    cand_issues[$repo]=$resume_issues$(
         jq -r --argjson claims "$claims" --argjson heads "$heads" \
               --arg words "$SKIP_WORDS" --arg labels "$SKIP_LABELS" \
               --argjson oldest "$oldest" "
@@ -245,7 +287,7 @@ survey_repo() {
             [ -f "$f" ] && wts+=$'\nworktree '"$gd"$'\n'"branch $(cat "$f")"
         done
     done
-    cand_prs[$repo]=$(
+    cand_prs[$repo]=$resume_prs$(
         jq -r --argjson oldest "$oldest" '
             [ .[] | select((.draft or .reviewed) | not) ]
             | sort_by(.createdAt) | if $oldest == 1 then . else reverse end
@@ -254,6 +296,7 @@ survey_repo() {
             d=$(ai_ask_existing "$root" pr "$number" "$wts") || d=
             [ -n "$d" ] && ai_ask_agent_running "$d" && continue
             skipped "$repo" pr "$number" && continue
+            grep -qx "$number" <<<"$resume_prs" && continue
             awk -v d="$d" -v b="branch refs/heads/$head" '
                 /^worktree / { w = substr($0, 10) }
                 $0 == b && w != d { found = 1 }
@@ -273,6 +316,46 @@ skipped() {
         END { exit !found }' "$SKIP_FILE"
 }
 skip() { printf '%s %s %s %s %s\n' "$(date +%s)" "$1" "$2" "$3" "$4" >>"$SKIP_FILE"; }
+
+# Agents --stop ended, as lines of "repo kind number dir".
+paused_in() {
+    [ -f "$PAUSED" ] || return 0
+    awk -v r="$1" '$1 == r { print $2, $3, $4 }' "$PAUSED"
+}
+unpause() {
+    [ -f "$PAUSED" ] || return 0
+    awk -v r="$1" -v k="$2" -v n="$3" '!($1 == r && $2 == k && $3 == n)' "$PAUSED" \
+        >"$PAUSED.new" && mv -f -- "$PAUSED.new" "$PAUSED"
+}
+
+# Per cent of memory in use, as the kernel counts what is available.
+mem_used() {
+    awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 }
+         END { printf "%d", (t - a) * 100 / t }' /proc/meminfo
+}
+
+# End every agent ai-auto started that is still running, keeping its
+# worktree and conversation, and list it in $PAUSED to be resumed.
+stop_all() {
+    local fn repo n dir kind session count=0
+    while read -r -u 3 fn repo n dir; do
+        kind=${fn#claude-}
+        [ -n "$dir" ] || case $kind in
+            issue) dir=$SRC/$repo-issue$n ;;
+            pr)    dir=$(ai_ask_existing "$SRC/$repo" pr "$n" 2>/dev/null) || continue ;;
+        esac
+        [ -d "$dir" ] && ai_ask_agent_running "$dir" || continue
+        session=$(ai_ask_session "$dir")
+        if [ "$dry" = 1 ]; then say "would stop: $fn $repo#$n in $dir"; continue; fi
+        tmux -L "$AGENT" kill-session -t "=$session" 2>/dev/null || continue
+        unpause "$repo" "$kind" "$n"
+        printf '%s %s %s %s\n' "$repo" "$kind" "$n" "$dir" >>"$PAUSED"
+        note "stopped $fn $repo#$n in $dir (paused, to resume)"
+        count=$(( count + 1 ))
+    done 3< <(sed -nE 's/^[0-9-]+ [0-9:]+ started (claude-(issue|pr)) ([^#]+)#([0-9]+)( in (.*))?$/\1 \3 \4 \6/p' < <(tac "$LOG") |
+             awk '!seen[$1" "$2" "$3]++')
+    [ "$dry" = 1 ] || say "stopped $count agents; ai-auto resumes them as memory allows"
+}
 
 # A string as an Emacs Lisp string.
 el_str() {
@@ -384,6 +467,7 @@ fill() {
     local kind=$1 max=$2
     local -n cands=$3 busy=$4
     local repo total=0 free got progress
+    [ "$full" = 0 ] || return 0
     local -A queue left
     for repo in "${REPOS[@]}"; do
         queue[$repo]=$(printf '%s\n' "${cands[$repo]-}" | cut -f1 | sed '/^$/d')
@@ -406,6 +490,11 @@ fill() {
             got=$(head -n1 <<<"${queue[$repo]}")
             [ -n "$got" ] || continue
             queue[$repo]=$(tail -n +2 <<<"${queue[$repo]}")
+            if [ "$(mem_used)" -ge "$mem_limit" ]; then
+                say "memory $(mem_used)% in use, at or over $mem_limit%: starting nothing more"
+                full=1
+                break 2
+            fi
             # A failure still moves the queue on, so the next one is tried.
             progress=1
             start "$repo" "$kind" "$got" || continue
@@ -416,6 +505,7 @@ fill() {
 }
 
 pass() {
+    full=0
     busy_lines=() idle_lines=()
     busy_issues=() busy_prs=() cand_issues=() cand_prs=()
     local repo
@@ -424,6 +514,9 @@ pass() {
     if [ "$status" = 1 ]; then
         say "At work (${max_issues} issue / ${max_prs} pr slots$([ "$per_repo" = 1 ] && echo ' per repo')):"
         [ ${#busy_lines[@]} -gt 0 ] && printf '  %s\n' "${busy_lines[@]}" || say "  none"
+        say "Memory: $(mem_used)% in use; starting stops at ${mem_limit}%"
+        say "Paused, to resume first:"
+        [ -s "$PAUSED" ] && sed 's/^/  /' "$PAUSED" || say "  none"
         say "Idle, not counted (still for ${idle_limit}m or more):"
         [ ${#idle_lines[@]} -gt 0 ] && printf '  %s\n' "${idle_lines[@]}" || say "  none"
         for repo in "${REPOS[@]}"; do
@@ -436,6 +529,8 @@ pass() {
     fill issue "$max_issues" cand_issues busy_issues
     fill pr "$max_prs" cand_prs busy_prs
 }
+
+if [ "$stop" = 1 ]; then stop_all; exit 0; fi
 
 emacsclient --eval t >/dev/null 2>&1 || [ "$dry" = 1 ] ||
     die "the Emacs daemon is not running"
