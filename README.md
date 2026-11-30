@@ -146,7 +146,7 @@ and `ai-idle`, look after the agents once they are running.
 | `ai-pr` | `~/.local/bin/{claude,antigravity,copilot,opencode,kilo,codex}-pr` | checks a pull request out into a worktree of its own and starts an agent in it |
 | `ai-issue` | `~/.local/bin/{claude,antigravity,copilot,opencode,kilo,codex}-issue` | cuts a worktree for an issue, starts an agent in it and asks it to fix the issue through to a pull request |
 | `ai-ask` | `~/.local/bin/ai-ask` | sourced by `ai-pr` and `ai-issue`: the session name, the not-yet-started list, and typing the request in once the agent is waiting |
-| `ai-auto` | `~/.local/bin/ai-auto` | keeps up to three claude agents fixing issues and three reviewing pull requests in each of nlmixr2est, rxode2 and rxode2lincmt, starting new ones in Emacs as others finish |
+| `ai-auto` | `~/.local/bin/ai-auto` | keeps up to two claude agents fixing reviewed pull requests, three reviewing pull requests and three fixing issues in each of nlmixr2est, rxode2 and rxode2lincmt, starting new ones in Emacs as others finish |
 | `ai-idle` | `~/.local/bin/ai-idle` | lists the agents whose screens have gone still -- finished, or waiting on you -- longest idle first |
 
 They are linked into `~/.local/bin`, not copied, so they stay in step with
@@ -506,6 +506,23 @@ rxode2 and rxode2lincmt) and starts new ones, through `emacsclient`, until there
 on issues and three on pull requests in each (`-i`, `-p`; `--total` for one
 limit across them all).  `ai-auto --loop` makes a pass every fifteen minutes;
 `ai-auto --status` says what is at work and what is next, and starts nothing.
+
+A third kind of agent, up to two in each (`-f`, `--fixes`; `0` for none), is
+the "other agent" `ai-issue-prompt` and `ai-pr-prompt` leave keeping up with
+the trunk and CI to.  It is started on a pull request you have reviewed since
+its last commit that still has something wrong with it: merge conflicts with
+what it targets, failing checks, or a reviewer asking for changes
+(`AI_AUTO_FIX_ON`, of `conflicts ci changes`).  It is asked for
+`ai-fix-prompt` in the pull request's own worktree -- a review agent left there,
+finished and idle, is asked to go on to it with the review still in its
+conversation -- and, like a review agent, it is done once you have a review of
+the pull request newer than its last commit.  None is started twice for the
+same last commit and the same things wrong (`~/.cache/ai-auto.fixed`), so one
+that could not be fixed waits for something to change.  Slots are filled
+fixes first, then reviews, then issues, so pull requests near the end of the
+line are got through before more are opened.  `--status` also counts each
+repository's open pull requests by where they stand: draft, to review, to fix
+(by what is wrong), and reviewed and clean.
 
 An issue's agent is done once a pull request for it -- from `issue-<N>` or any
 `issue-<N>-part<K>` -- is on GitHub, and a pull request's once you have a review

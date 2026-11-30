@@ -2668,6 +2668,42 @@ these out, through ai-ask, the same way."
   :type 'string
   :group 'tools)
 
+(defcustom ai-fix-prompt
+  (concat "Pull request #%p has been reviewed, but %w.  Can you fix that, "
+          "committing and pushing to its branch often; run `air format .' "
+          "over the R you touch before each commit.  For merge conflicts: %m, "
+          "resolving each conflict so both sides' intent is kept; where "
+          "that needs a choice only the author can make, stop and tell me "
+          "rather than guessing.  For failing checks, read the failures "
+          "(`gh pr checks %p', `gh run view --log-failed') and fix their "
+          "cause -- the code rather than the test, unless the test is what is "
+          "wrong.  A check failing for a reason outside this pull request (a "
+          "flaky runner, an outage, the same failure already on %o/%t) is not "
+          "to be fixed here: rerun it once (`gh run rerun --failed') and say "
+          "so.  For requested changes, work through each review thread from "
+          "someone else that is not yet resolved (`gh pr view %p --comments'), "
+          "replying on it with what was done; leave any that asks for a "
+          "decision only the author can make, and say so on it.  Before "
+          "fixing anything, look through the other open pull requests "
+          "(`gh pr list') for one that already fixes it, and leave it to "
+          "that one.  Once done, have an independent reviewer (preferring %r) "
+          "look over what you changed and fix what it finds; then submit a "
+          "review of the pull request (`gh pr review %p --comment') saying "
+          "what you fixed, and what you left and why")
+  "What ai-auto asks an agent fixing a reviewed pull request to do.
+
+That is a pull request reviewed since its last commit that still has
+something wrong with it: merge conflicts, failing checks, or changes a
+reviewer asked for.  %p is replaced by the pull request number, %w by
+what is wrong with it, %r by the reviewer -- see `ai-reviewer' -- %o by
+the remote that has the branch it targets and %t by that branch, and %m
+by keeping up with it: merging it in, or, for a pull request stacked on
+another, rebasing the whole stack onto the branch the bottom of it
+targets.  This agent is the other one `ai-issue-prompt' and
+`ai-pr-prompt' leave keeping up with the trunk and CI to."
+  :type 'string
+  :group 'tools)
+
 (defcustom ai-send-quiet-seconds 3
   "How long an agent's terminal must be still before it is taken to be waiting.
 

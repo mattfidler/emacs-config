@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# ai-auto -- keep a fixed number of agents fixing issues and reviewing pull
-# requests, starting each one in Emacs through `claude-issue' / `claude-pr'.
+# ai-auto -- keep a fixed number of agents fixing issues, reviewing pull
+# requests, and fixing what is left wrong with reviewed ones, starting each one
+# in Emacs through `claude-issue' / `claude-pr' / `ai-fix-prompt'.
 #
 # Each pass counts the agents still at work, across the repositories in
 # AI_AUTO_REPOS (nlmixr2est, rxode2 and rxode2lincmt by default), and starts new ones until
-# there are up to --issues of them on issues and up to --prs on pull requests.
-# Run it once, from cron or a systemd timer, or leave it running with --loop.
+# there are up to --fixes of them fixing reviewed pull requests, up to --prs
+# reviewing pull requests, and up to --issues on issues -- in that order, so
+# pull requests near the end of the line are got through before more are
+# opened.  Run it once, from cron or a systemd timer, or leave it running with
+# --loop.
 #
 # An issue agent is at work while its tmux session (an Emacs claude buffer) is
 # alive in ~/src/<repo>-issue<N> and the issue is still open with no pull
@@ -16,6 +20,20 @@
 # A pull request agent is at work while its session is alive in the pull
 # request's worktree, the pull request is open, and you have not submitted a
 # review of it since its last commit -- which is how its job ends.
+#
+# A fix agent is the "other agent" ai-issue-prompt and ai-pr-prompt leave
+# keeping up with the trunk and fixing CI to.  It is started on a pull request
+# you have reviewed since its last commit that still has something wrong with
+# it (AI_AUTO_FIX_ON): merge conflicts with what it targets (conflicts), failing
+# checks (ci), or a reviewer asking for changes (changes).  It works in the
+# pull request's own worktree -- a review agent left there, finished, is asked
+# to go on to the fix, with the review still in its conversation -- and its job
+# ends, as a review agent's does, with a review of yours newer than its last
+# commit.  It is at work while its session is alive in that worktree, the pull
+# request is reviewed and still has something wrong with it.  A pull request is
+# not given to a fix agent twice for the same last commit and the same things
+# wrong (AI_AUTO_FIXED): one that could not be fixed waits for something to
+# change rather than taking a slot every pass.
 #
 # An idle agent does not hold a slot: one whose screen has not changed for
 # --idle minutes (30 by default) has stopped -- to ask you something, as like
@@ -50,6 +68,8 @@
 # Usage: ai-auto [options]
 #   -i, --issues N     issue agents to keep at work (default 3)
 #   -p, --prs N        pull request agents to keep at work (default 3)
+#   -f, --fixes N      fix agents to keep at work on reviewed pull requests
+#                      (default 2; 0 for none)
 #       --total        the limits are across all repositories (default: per repository)
 #       --idle MIN     an agent still for MIN minutes is idle (default 30)
 #       --mem PCT      start nothing once PCT per cent of memory is in use
@@ -62,7 +82,9 @@
 #       --pop          show each agent's buffer in Emacs as it starts
 #                      (default: started in the background, windows untouched)
 #   -n, --dry-run      say what would be started; start nothing
-#       --status       list the agents at work and what is next; start nothing
+#       --status       list the agents at work, the pull requests of each
+#                      repository by where they stand, and what is next; start
+#                      nothing
 #   -h, --help
 #
 # Environment:
@@ -75,6 +97,10 @@
 #   AI_AUTO_PAUSED       agents --stop ended, to resume (default
 #                        ~/.cache/ai-auto.paused)
 #   AI_AUTO_LOG          log of what was started (default ~/.cache/ai-auto.log)
+#   AI_AUTO_FIX_ON       what a fix agent is started for, of conflicts, ci and
+#                        changes (default "conflicts ci changes")
+#   AI_AUTO_FIXED        the fixes started, so none is started twice for the
+#                        same commit (default ~/.cache/ai-auto.fixed)
 #
 # Needs: the Emacs daemon (emacsclient), gh, jq, tmux, and ai-ask on PATH.
 
@@ -87,9 +113,11 @@ SKIP_WORDS=${AI_AUTO_SKIP_WORDS:-'triage|tracking|tracker|todo|to-do|roadmap|epi
 SKIP_LABELS=${AI_AUTO_SKIP_LABELS:-'question|discussion|wontfix|won.t fix|duplicate|invalid|on.hold|blocked|help wanted'}
 LOG=${AI_AUTO_LOG:-$HOME/.cache/ai-auto.log}
 PAUSED=${AI_AUTO_PAUSED:-$HOME/.cache/ai-auto.paused}
+FIXED=${AI_AUTO_FIXED:-$HOME/.cache/ai-auto.fixed}
+FIX_ON=$(printf '%s\n' ${AI_AUTO_FIX_ON:-conflicts ci changes} | jq -R . | jq -sc .)
 AGENT=claude
 
-idle_limit=${AI_AUTO_IDLE:-30} max_issues=3 max_prs=3 per_repo=1 oldest=0 loop=0 interval=15
+idle_limit=${AI_AUTO_IDLE:-30} max_issues=3 max_prs=3 max_fixes=2 per_repo=1 oldest=0 loop=0 interval=15
 pop=0 dry=0 status=0 stop=0 mem_limit=${AI_AUTO_MEM:-50}
 
 die()  { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
@@ -100,6 +128,7 @@ while [ $# -gt 0 ]; do
     case $1 in
         -i|--issues)  max_issues=${2:?}; shift ;;
         -p|--prs)     max_prs=${2:?}; shift ;;
+        -f|--fixes)   max_fixes=${2:?}; shift ;;
         --total)      per_repo=0 ;;
         --per-repo)   per_repo=1 ;;
         --idle)       idle_limit=${2:?}; shift ;;
@@ -116,7 +145,7 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-case $max_issues$max_prs$interval$idle_limit$mem_limit in *[!0-9]*) die "counts and minutes are whole numbers" ;; esac
+case $max_issues$max_prs$max_fixes$interval$idle_limit$mem_limit in *[!0-9]*) die "counts and minutes are whole numbers" ;; esac
 
 for cmd in gh jq tmux emacsclient; do
     command -v "$cmd" >/dev/null 2>&1 || die "$cmd is not installed"
@@ -130,10 +159,14 @@ me=$(gh api user --jq .login 2>/dev/null) || die "gh is not logged in"
 
 # ------------------------------------------------------------------ GitHub
 
-# The open pull requests of ROOT as a JSON array of {number, draft, reviewed}:
-# reviewed is whether $me has submitted a review since the last commit.  A
-# hand-written query: gh pr list asking for reviews and commits together runs
-# past GitHub's 500,000-node limit.
+# The open pull requests of ROOT as a JSON array of {number, createdAt, draft,
+# head, last, reviewed, problems}: reviewed is whether $me has submitted a
+# review since the last commit, last that commit's date, and problems what is
+# wrong with it, of those in AI_AUTO_FIX_ON -- "conflicts" with what it targets
+# (GitHub's UNKNOWN, still working it out, is not counted), "ci" checks
+# failing, a reviewer asking for "changes".  A hand-written query: gh pr list
+# asking for reviews and commits together runs past GitHub's 500,000-node
+# limit.
 open_prs() {
     local root=$1 owner name
     IFS=/ read -r owner name < <(cd "$root" && gh repo view --json nameWithOwner --jq .nameWithOwner)
@@ -144,18 +177,24 @@ open_prs() {
                        orderBy: {field: CREATED_AT, direction: DESC}) {
             pageInfo { hasNextPage endCursor }
             nodes {
-              number isDraft createdAt headRefName
-              commits(last: 1) { nodes { commit { committedDate } } }
+              number isDraft createdAt headRefName mergeable reviewDecision
+              commits(last: 1) { nodes { commit {
+                committedDate statusCheckRollup { state } } } }
               reviews(last: 30) { nodes { author { login } submittedAt } }
             }
           }
         }
       }' 2>/dev/null |
-        jq -s --arg me "$me" '[.[].data.repository.pullRequests.nodes[]
+        jq -s --arg me "$me" --argjson fixon "$FIX_ON" '[.[].data.repository.pullRequests.nodes[]
             | (.commits.nodes[0].commit.committedDate // "") as $last
-            | {number, createdAt, draft: .isDraft, head: .headRefName,
+            | (.commits.nodes[0].commit.statusCheckRollup.state // "") as $ci
+            | {number, createdAt, draft: .isDraft, head: .headRefName, last: $last,
                reviewed: any(.reviews.nodes[]; .author.login == $me
-                                              and .submittedAt >= $last)}]'
+                                              and .submittedAt >= $last),
+               problems: [ (if .mergeable == "CONFLICTING" then "conflicts" else empty end),
+                           (if $ci == "FAILURE" or $ci == "ERROR" then "ci" else empty end),
+                           (if .reviewDecision == "CHANGES_REQUESTED" then "changes" else empty end)
+                         | select(. as $p | $fixon | index($p)) ]}]'
 }
 
 # Whether issue JSON {title, body, labels} asks for one task -- see the top.
@@ -171,9 +210,35 @@ single_task_filter='
 
 # ------------------------------------------------------------------ one pass
 
-declare -A busy_issues busy_prs     # repo -> count
+declare -A busy_issues busy_prs busy_fixes     # repo -> count
 declare -a busy_lines idle_lines
-declare -A cand_issues cand_prs     # repo -> newline list of numbers
+declare -A cand_issues cand_prs cand_fixes     # repo -> newline list of numbers
+declare -A fix_why fix_last                    # repo#n -> problems, last commit
+declare -A standing                            # repo -> where its PRs stand
+
+# What is wrong with a pull request, as the words its fix agent is asked
+# about: PROBLEMS is a comma-separated list of conflicts, ci and changes.
+why_words() {
+    local p out=
+    for p in ${1//,/ }; do
+        case $p in
+            conflicts) p="it has merge conflicts with the branch it targets" ;;
+            ci)        p="its CI checks are failing" ;;
+            changes)   p="a reviewer has asked for changes that are not yet addressed" ;;
+        esac
+        out="${out:+$out; }$p"
+    done
+    printf '%s' "$out"
+}
+
+# Whether a fix of REPO#N was already started for its last commit LAST with
+# the same PROBLEMS wrong.
+fixed_already() {
+    [ -f "$FIXED" ] || return 1
+    awk -v r="$1" -v n="$2" -v l="$3" -v p="$4" '
+        $2 == r && $3 == n && $4 == l && $5 == p { found = 1 }
+        END { exit !found }' "$FIXED"
+}
 
 # Minutes since the agent's screen in worktree DIR last changed.
 idle_for() {
@@ -197,6 +262,7 @@ at_work() {
     case $kind in
         issue) busy_issues[$repo]=$(( ${busy_issues[$repo]} + 1 )) ;;
         pr)    busy_prs[$repo]=$(( ${busy_prs[$repo]} + 1 )) ;;
+        fix)   busy_fixes[$repo]=$(( ${busy_fixes[$repo]} + 1 )) ;;
     esac
 }
 
@@ -211,8 +277,25 @@ survey_repo() {
     issues=$(cd "$root" && gh issue list --state open --limit 300 \
                  --json number,title,body,labels,createdAt 2>/dev/null) || issues='[]'
 
+    # What is wrong with each reviewed pull request, for its fix agent; and
+    # how many stand where, for --status.
+    local why_line
+    while IFS=$'\t' read -r n b why_line; do
+        [ -n "$n" ] || continue
+        fix_why[$repo#$n]=$why_line fix_last[$repo#$n]=$b
+    done < <(jq -r '.[] | select(.reviewed and (.draft | not) and (.problems | length > 0))
+                    | "\(.number)\t\(.last)\t\(.problems | join(","))"' <<<"$prs")
+    standing[$repo]=$(jq -r '
+        def n(f): [.[] | select(f)] | length;
+        "\(length) open: \(n(.draft)) draft, \(n((.draft or .reviewed) | not)) to review, " +
+        "\(n(.reviewed and (.draft | not) and (.problems | length > 0))) to fix " +
+        "(\(n(.reviewed and (.draft | not) and (.problems | index("conflicts")))) conflicts, " +
+        "\(n(.reviewed and (.draft | not) and (.problems | index("ci")))) ci, " +
+        "\(n(.reviewed and (.draft | not) and (.problems | index("changes")))) changes), " +
+        "\(n(.reviewed and (.draft | not) and (.problems | length == 0))) reviewed and clean"' <<<"$prs")
+
     # Agents at work.
-    busy_issues[$repo]=0 busy_prs[$repo]=0
+    busy_issues[$repo]=0 busy_prs[$repo]=0 busy_fixes[$repo]=0
     while IFS= read -r d; do
         b=$(basename -- "$d")
         if [[ $b =~ ^$repo-issue([0-9]+)$ ]]; then
@@ -227,16 +310,21 @@ survey_repo() {
         elif [[ $b =~ ^$repo-.*pr([0-9]+)$ ]]; then
             n=${BASH_REMATCH[1]}
             ai_ask_agent_running "$d" || continue
-            jq -e --argjson n "$n" 'any(.[]; .number == $n and (.reviewed | not))' \
-               <<<"$prs" >/dev/null || continue
-            at_work pr "$repo" "$n" "$d"
+            # Not reviewed since its last commit: reviewing.  Reviewed, with
+            # something still wrong: fixing.  Reviewed and clean: done.
+            if jq -e --argjson n "$n" 'any(.[]; .number == $n and (.reviewed | not))' \
+                  <<<"$prs" >/dev/null; then
+                at_work pr "$repo" "$n" "$d"
+            elif [ -n "${fix_why[$repo#$n]-}" ]; then
+                at_work fix "$repo" "$n" "$d"
+            fi
         fi
     done < <(git -C "$root" worktree list --porcelain | sed -n 's/^worktree //p')
 
     # Paused agents to resume, ahead of anything new: still open, not
     # finished, and with no agent back at work on them.  The rest are done
     # with, and dropped from the list.
-    local kind dir resume_issues= resume_prs=
+    local kind dir resume_issues= resume_prs= resume_fixes=
     while read -r -u 3 kind n dir; do
         if ai_ask_agent_running "$dir"; then unpause "$repo" "$kind" "$n"; continue; fi
         case $kind in
@@ -253,6 +341,10 @@ survey_repo() {
                       <<<"$prs" >/dev/null
                 then resume_prs+="$n"$'\n'
                 else unpause "$repo" pr "$n"; fi ;;
+            fix)
+                if [ -d "$dir" ] && [ -n "${fix_why[$repo#$n]-}" ]
+                then resume_fixes+="$n"$'\t'"(resume)"$'\n'
+                else unpause "$repo" fix "$n"; fi ;;
         esac
     done 3< <(paused_in "$repo")
 
@@ -303,6 +395,32 @@ survey_repo() {
                 END { exit !found }' <<<"$wts" && continue
             printf '%s\n' "$number"
         done)
+
+    # Pull requests to fix: reviewed since their last commit, with something
+    # still wrong, not already given a fix for that commit and those problems,
+    # and with no agent busy in their worktree.  One there that has gone idle
+    # -- the review agent, finished -- is asked to go on to the fix.  As with
+    # reviews, the branch must not be checked out in some other worktree.
+    local why
+    cand_fixes[$repo]=$resume_fixes$(
+        jq -r --argjson oldest "$oldest" '
+            [ .[] | select(.reviewed and (.draft | not) and (.problems | length > 0)) ]
+            | sort_by(.createdAt) | if $oldest == 1 then . else reverse end
+            | .[] | "\(.number)\t\(.head)"' <<<"$prs" |
+        while IFS=$'\t' read -r number head; do
+            why=${fix_why[$repo#$number]}
+            d=$(ai_ask_existing "$root" pr "$number" "$wts") || d=
+            [ -n "$d" ] && ai_ask_agent_running "$d" &&
+                [ "$(idle_for "$d")" -lt "$idle_limit" ] && continue
+            skipped "$repo" fix "$number" && continue
+            grep -q "^$number"$'\t' <<<"$resume_fixes" && continue
+            fixed_already "$repo" "$number" "${fix_last[$repo#$number]}" "$why" && continue
+            awk -v d="$d" -v b="branch refs/heads/$head" '
+                /^worktree / { w = substr($0, 10) }
+                $0 == b && w != d { found = 1 }
+                END { exit !found }' <<<"$wts" && continue
+            printf '%s\t%s\n' "$number" "$why"
+        done)
 }
 
 # Work that failed to start is passed over for a day rather than tried again
@@ -341,8 +459,8 @@ stop_all() {
     while read -r -u 3 fn repo n dir; do
         kind=${fn#claude-}
         [ -n "$dir" ] || case $kind in
-            issue) dir=$SRC/$repo-issue$n ;;
-            pr)    dir=$(ai_ask_existing "$SRC/$repo" pr "$n" 2>/dev/null) || continue ;;
+            issue)  dir=$SRC/$repo-issue$n ;;
+            pr|fix) dir=$(ai_ask_existing "$SRC/$repo" pr "$n" 2>/dev/null) || continue ;;
         esac
         [ -d "$dir" ] && ai_ask_agent_running "$dir" || continue
         session=$(ai_ask_session "$dir")
@@ -352,7 +470,7 @@ stop_all() {
         printf '%s %s %s %s\n' "$repo" "$kind" "$n" "$dir" >>"$PAUSED"
         note "stopped $fn $repo#$n in $dir (paused, to resume)"
         count=$(( count + 1 ))
-    done 3< <(sed -nE 's/^[0-9-]+ [0-9:]+ started (claude-(issue|pr)) ([^#]+)#([0-9]+)( in (.*))?$/\1 \3 \4 \6/p' < <(tac "$LOG") |
+    done 3< <(sed -nE 's/^[0-9-]+ [0-9:]+ started (claude-(issue|pr|fix)) ([^#]+)#([0-9]+)( in (.*))?$/\1 \3 \4 \6/p' < <(tac "$LOG") |
              awk '!seen[$1" "$2" "$3]++')
     [ "$dry" = 1 ] || say "stopped $count agents; ai-auto resumes them as memory allows"
 }
@@ -412,8 +530,8 @@ pr_worktree() {
 # at a time, and a C-g in that time would cut it off.
 start() {
     local repo=$1 kind=$2 number=$3 root=$SRC/$1 fn wt text elisp out try
-    local remote target keep_up
-    case $kind in issue) fn=claude-issue ;; pr) fn=claude-pr ;; esac
+    local remote target keep_up why call
+    case $kind in issue) fn=claude-issue ;; pr) fn=claude-pr ;; fix) fn=claude-fix ;; esac
     if [ "$dry" = 1 ]; then
         say "would start: $fn $repo#$number"
         return 0
@@ -441,17 +559,47 @@ start() {
                       (?o . $(el_str "${remote:-origin}"))
                       (?t . $(el_str "${target:-main}"))
                       (?m . $(el_str "$keep_up"))))" ;;
+        fix)
+            why=${fix_why[$repo#$number]-}
+            [ -n "$why" ] || { note "FAILED $fn $repo#$number: nothing wrong with it now"; return 1; }
+            wt=$(pr_worktree "$root" "$number") || {
+                note "FAILED $fn $repo#$number: $wt (skipped for a day)"
+                skip "$repo" "$kind" "$number" checkout
+                return 1; }
+            { IFS= read -r remote; IFS= read -r target; IFS= read -r keep_up; } \
+                < <(ai_ask_pr_target "$root" "$number" ai-auto 2>/dev/null)
+            text="(format-spec ai-fix-prompt
+                    \`((?p . $(el_str "$number"))
+                      (?r . ,(ai-ask--reviewer \"claude\"))
+                      (?o . $(el_str "${remote:-origin}"))
+                      (?t . $(el_str "${target:-main}"))
+                      (?m . $(el_str "$keep_up"))
+                      (?w . $(el_str "$(why_words "$why")"))))" ;;
+    esac
+    # A fix goes to the pull request's worktree through ai-gh--start, with the
+    # request as AGAIN too: so a review agent still there, finished, is asked
+    # for the fix rather than left be, and a claude picking up a conversation
+    # had there is asked for it after settling what it left open.
+    case $kind in
+        fix) call="(let ((text $text))
+                     (ai-gh--start \"claude\" #'claude-code--start-buffer
+                                   $(el_str "$wt/") text
+                                   (apply-partially #'identity text)))" ;;
+        *)   call="($fn $(el_str "$number") $text)" ;;
     esac
     # yes-or-no-p answers no: nothing should ask, and no one is there to answer.
     elisp="(let ((default-directory $(el_str "$root/")))
               (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) nil))
                         ((symbol-function 'y-or-n-p) (lambda (&rest _) nil)))
                 ($( [ "$pop" = 1 ] && echo progn || echo save-window-excursion )
-                  ($fn $(el_str "$number") $text)))
+                  $call))
               t)"
     for try in 1 2; do
         if out=$(timeout 300 emacsclient --eval "$elisp" 2>&1 9>&-); then
             note "started $fn $repo#$number in $wt"
+            [ "$kind" = fix ] &&
+                printf '%s %s %s %s %s\n' "$(date +%s)" "$repo" "$number" \
+                       "${fix_last[$repo#$number]}" "$why" >>"$FIXED"
             return 0
         fi
         # A quit -- a C-g in Emacs as it ran -- is worth one more go.
@@ -507,12 +655,17 @@ fill() {
 pass() {
     full=0
     busy_lines=() idle_lines=()
-    busy_issues=() busy_prs=() cand_issues=() cand_prs=()
+    busy_issues=() busy_prs=() busy_fixes=() cand_issues=() cand_prs=() cand_fixes=()
+    fix_why=() fix_last=() standing=()
     local repo
     for repo in "${REPOS[@]}"; do survey_repo "$repo"; done
 
     if [ "$status" = 1 ]; then
-        say "At work (${max_issues} issue / ${max_prs} pr slots$([ "$per_repo" = 1 ] && echo ' per repo')):"
+        say "Pull requests:"
+        for repo in "${REPOS[@]}"; do
+            [ -n "${standing[$repo]-}" ] && say "  $repo: ${standing[$repo]}"
+        done
+        say "At work (${max_fixes} fix / ${max_prs} pr / ${max_issues} issue slots$([ "$per_repo" = 1 ] && echo ' per repo')):"
         [ ${#busy_lines[@]} -gt 0 ] && printf '  %s\n' "${busy_lines[@]}" || say "  none"
         say "Memory: $(mem_used)% in use; starting stops at ${mem_limit}%"
         say "Paused, to resume first:"
@@ -520,14 +673,19 @@ pass() {
         say "Idle, not counted (still for ${idle_limit}m or more):"
         [ ${#idle_lines[@]} -gt 0 ] && printf '  %s\n' "${idle_lines[@]}" || say "  none"
         for repo in "${REPOS[@]}"; do
+            say "Next fixes in $repo:"
+            printf '%s\n' "${cand_fixes[$repo]}" | sed '/^$/d' | head -5 | sed 's/^/  #/'
             say "Next issues in $repo:"
             printf '%s\n' "${cand_issues[$repo]}" | sed '/^$/d' | head -5 | sed 's/^/  #/'
             say "Next pull requests in $repo:"
             printf '%s\n' "${cand_prs[$repo]}" | sed '/^$/d' | head -5 | sed 's/^/  #/'
         done
     fi
-    fill issue "$max_issues" cand_issues busy_issues
+    # Nearest the end of the line first: fixing what is reviewed, then
+    # reviewing, and only then opening more pull requests from issues.
+    fill fix "$max_fixes" cand_fixes busy_fixes
     fill pr "$max_prs" cand_prs busy_prs
+    fill issue "$max_issues" cand_issues busy_issues
 }
 
 if [ "$stop" = 1 ]; then stop_all; exit 0; fi
