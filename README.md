@@ -462,7 +462,7 @@ background polls the agent's tmux pane instead, and types the request in with
 pull request commands work the same way, with `AI_PR_PROMPT`.
 
 Emacs and the scripts pick the reviewer the same way, through `ai-ask` (Emacs
-runs it in an interactive bash, so it sees `~/.bashrc`'s variables): `agy`, then `codex`, then `kilo`, then
+runs it in an interactive bash, so it sees `~/.bashrc`'s variables): `codex`, then `agy`, then `kilo`, then
 Claude Fable (`AI_REVIEWERS` to change the order), skipping the agent doing the work
 and any reviewer that is out of credits.  Mark one out with the date its
 credits come back, set at startup (`~/.bashrc`), and it lapses by itself:
