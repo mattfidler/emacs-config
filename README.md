@@ -445,7 +445,7 @@ HEAD.  Once the agent's terminal has drawn its prompt and gone quiet for
 is working on the issue, stopping if anyone is, and claim it -- assigning itself
 and commenting that it is starting on it, so it is clear who has it -- then fix
 the issue, committing and pushing often (keeping up with `origin/main` is left to another agent),
-then have an independent reviewer -- agy, then codex, then kilo, then Claude Fable,
+then have an independent reviewer -- codex, then agy, then kilo, then Claude Fable,
 whichever still has credits (see below, and `ai-reviewer`) -- go over it until
 it comes back clean, leaving any finding another open pull request already fixes
 to that one, and open the pull request.  `C-u` first lets you edit what it is asked.  Asking again for an issue
