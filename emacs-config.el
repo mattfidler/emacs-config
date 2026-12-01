@@ -1991,7 +1991,9 @@ Emacs buffer or a terminal -- is currently viewing it."
 A session whose name matches is shown by `ai-tmux-list' and
 `ai-tmux-switch' as on the \"default\" server, and attached to with a
 plain `tmux attach'.  The default catches ferx-* and nlme-*, the
-triage sessions among them.  nil lists none."
+triage sessions among them.  nil lists none.  The shell's ai-idle, and
+so `ai-idle' here, goes by AI_IDLE_OTHER instead, which by default
+matches the same."
   :type '(choice (const :tag "None" nil) regexp)
   :group 'tools)
 

@@ -7,7 +7,11 @@
 # a question for you.  A working claude redraws its spinner all the time, so it
 # never looks idle.  This lists those, longest idle first, with the directory
 # each is in, so you know which worktree's conversation to go back to
-# (`C-c a j' in Emacs, or <agent>-tmux run from that directory).  --join goes
+# (`C-c a j' in Emacs, or <agent>-tmux run from that directory).  Agents
+# started some other way leave their sessions on the ordinary tmux server, and
+# the ones named as AI_IDLE_OTHER matches -- ferx-* and nlme-* unless it says
+# otherwise, the same as ai-tmux-other-session-regexp in Emacs -- are listed
+# too, as agent "default".  --join goes
 # straight back to the one idle longest, as `C-c a J' does in Emacs.
 #
 # An idle agent whose worktree has been removed -- every pane of its session
@@ -29,6 +33,11 @@
 #   -j, --join      attach this terminal to the agent idle longest
 #       --keep-dead do not end idle sessions whose worktree has been removed
 #   -h, --help
+#
+# Environment:
+#   AI_AUTO_IDLE    default for --min
+#   AI_IDLE_OTHER   extended regexp for the sessions on the default tmux server
+#                   to take for agents (default ^(ferx|nlme)-; empty for none)
 
 set -uo pipefail
 
@@ -50,6 +59,23 @@ done
 case $min in ''|*[!0-9]*) printf 'ai-idle: --min takes whole minutes\n' >&2; exit 2 ;; esac
 
 now=$(date +%s)
+other=${AI_IDLE_OTHER-'^(ferx|nlme)-'}
+
+# Every agent session, as SERVER, NAME, ACTIVITY and DIRECTORY, tab separated:
+# all of each agent's own server, and of the default one those named as
+# AI_IDLE_OTHER matches.
+sessions() {
+    local server
+    for server in claude antigravity copilot opencode kilo codex; do
+        tmux -L "$server" list-sessions -F \
+             "$server	#{session_name}	#{window_activity}	#{pane_current_path}" \
+             2>/dev/null
+    done
+    [ -z "$other" ] ||
+        tmux -L default list-sessions -F \
+             "default	#{session_name}	#{window_activity}	#{pane_current_path}" \
+             2>/dev/null | awk -F'\t' -v re="$other" '$2 ~ re'
+}
 
 # Whether every pane of SESSION on tmux server AGENT is in a removed directory.
 dead() {
@@ -64,27 +90,20 @@ dead() {
 
 if [ "$keep_dead" = 0 ]; then
     ended=0
-    for agent in claude antigravity copilot opencode kilo codex; do
-        while IFS=$'\t' read -r act session; do
-            [ -n "$session" ] || continue
-            [ $(( (now - act) / 60 )) -ge "$min" ] || continue
-            dead "$agent" "$session" || continue
-            tmux -L "$agent" kill-session -t "=$session" 2>/dev/null &&
-                ended=$((ended + 1))
-        done < <(tmux -L "$agent" list-sessions \
-                      -F "#{window_activity}	#{session_name}" 2>/dev/null)
-    done
+    while IFS=$'\t' read -r agent session act _; do
+        [ -n "$session" ] || continue
+        [ $(( (now - act) / 60 )) -ge "$min" ] || continue
+        dead "$agent" "$session" || continue
+        tmux -L "$agent" kill-session -t "=$session" 2>/dev/null &&
+            ended=$((ended + 1))
+    done < <(sessions)
     [ "$ended" = 0 ] ||
         printf 'ai-idle: ended %s idle session%s whose worktree is gone\n' \
                "$ended" "$([ "$ended" = 1 ] || printf s)" >&2
 fi
 
 rows=$(
-    for agent in claude antigravity copilot opencode kilo codex; do
-        tmux -L "$agent" list-sessions \
-             -F "#{window_activity}	$agent	#{session_name}	#{pane_current_path}" \
-             2>/dev/null
-    done | while IFS=$'\t' read -r act agent session dir; do
+    sessions | while IFS=$'\t' read -r agent session act dir; do
         idle=$(( (now - act) / 60 ))
         [ "$all" = 1 ] || [ "$idle" -ge "$min" ] || continue
         printf '%s\t%s\t%s\t%s\n' "$idle" "$agent" "$session" "$dir"

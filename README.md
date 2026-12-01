@@ -558,7 +558,10 @@ logged to `~/.cache/ai-auto.log` and passed over for a day
 
 `ai-idle` lists every agent, of any kind, whose screen has not changed for 30
 minutes (`-m`), longest first, with the worktree it is in; `-a` lists the busy
-ones too, and `-s` prints only the session names, for scripts.  `ai-idle -j`
+ones too, and `-s` prints only the session names, for scripts.  Agents started some
+other way, on the ordinary tmux server, are included too, as `default`, when
+their names match `AI_IDLE_OTHER` (an extended regexp, `^(ferx|nlme)-` by
+default, the same as `ai-tmux-other-session-regexp` in Emacs).  `ai-idle -j`
 attaches the terminal to the one idle longest; in Emacs `C-c a J`
 (`ai-idle-join`) shows it there, and `C-c a I` (`M-x ai-idle`) lists them all,
 longest idle first, to join one with `RET` (the keys are `ai-tmux-list`'s);
