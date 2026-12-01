@@ -405,8 +405,9 @@ review -- it may be asking the author for something -- and a worktree left
 behind with no agent in it does not hide one.  Typing a number in anyway
 re-enters its worktree, which re-attaches to the conversation already there.
 
-Once the agent is waiting for input it is asked for `ai-pr-prompt`: check no one
-else has said on the pull request that they are reviewing it, stopping if
+Once the agent is waiting for input it is asked for `ai-pr-prompt`: stop if you
+(the `gh` user) have already submitted a review of it since its last commit;
+check no one else has said on the pull request that they are reviewing it, stopping if
 someone has, and otherwise say there that it is starting a review, so it is
 clear who is reviewing it; then review the pull request, fix what it finds -- except what another open pull request already
 fixes, which it leaves to that one -- run `air format .` over the R it touches
