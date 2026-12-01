@@ -7,27 +7,40 @@
 # a question for you.  A working claude redraws its spinner all the time, so it
 # never looks idle.  This lists those, longest idle first, with the directory
 # each is in, so you know which worktree's conversation to go back to
-# (`C-c a j' in Emacs, or <agent>-tmux run from that directory).
+# (`C-c a j' in Emacs, or <agent>-tmux run from that directory).  --join goes
+# straight back to the one idle longest, as `C-c a J' does in Emacs.
+#
+# An idle agent whose worktree has been removed -- every pane of its session
+# sitting in a directory that is gone -- has nothing left to go back to, so
+# each run ends those sessions first (--keep-dead to leave them), saying so on
+# stderr.  A busy one is never touched.
 #
 # ai-auto uses the same measure, and the same default, to decide that an agent
 # no longer holds one of its slots.
 #
-# Usage: ai-idle [-m MIN] [-a] [-k]
+# Usage: ai-idle [-m MIN] [-a] [-s | -t | -j]
 #   -m, --min MIN   idle means still for MIN minutes or more (default 30,
 #                   or AI_AUTO_IDLE)
 #   -a, --all       list every agent, busy ones too, with how long each has
 #                   been still
 #   -s, --sessions  print only the session names, one a line (for scripts)
+#   -t, --tsv       print minutes idle, agent, session and directory,
+#                   tab separated, one a line (for scripts, and Emacs)
+#   -j, --join      attach this terminal to the agent idle longest
+#       --keep-dead do not end idle sessions whose worktree has been removed
 #   -h, --help
 
 set -uo pipefail
 
-min=${AI_AUTO_IDLE:-30} all=0 names=0
+min=${AI_AUTO_IDLE:-30} all=0 names=0 tsv=0 join=0 keep_dead=0
 while [ $# -gt 0 ]; do
     case $1 in
         -m|--min)      min=${2:?}; shift ;;
         -a|--all)      all=1 ;;
         -s|--sessions) names=1 ;;
+        -t|--tsv)      tsv=1 ;;
+        -j|--join)     join=1 ;;
+        --keep-dead)   keep_dead=1 ;;
         -h|--help)     sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
         *)             printf 'ai-idle: unknown option %s (see --help)\n' "$1" >&2
                        exit 2 ;;
@@ -37,6 +50,35 @@ done
 case $min in ''|*[!0-9]*) printf 'ai-idle: --min takes whole minutes\n' >&2; exit 2 ;; esac
 
 now=$(date +%s)
+
+# Whether every pane of SESSION on tmux server AGENT is in a removed directory.
+dead() {
+    local agent=$1 session=$2 path any=0
+    while IFS= read -r path; do
+        any=1
+        case $path in *' (deleted)') ;; *) return 1 ;; esac
+    done < <(tmux -L "$agent" list-panes -s -t "=$session" \
+                  -F '#{pane_current_path}' 2>/dev/null)
+    [ "$any" = 1 ]
+}
+
+if [ "$keep_dead" = 0 ]; then
+    ended=0
+    for agent in claude antigravity copilot opencode kilo codex; do
+        while IFS=$'\t' read -r act session; do
+            [ -n "$session" ] || continue
+            [ $(( (now - act) / 60 )) -ge "$min" ] || continue
+            dead "$agent" "$session" || continue
+            tmux -L "$agent" kill-session -t "=$session" 2>/dev/null &&
+                ended=$((ended + 1))
+        done < <(tmux -L "$agent" list-sessions \
+                      -F "#{window_activity}	#{session_name}" 2>/dev/null)
+    done
+    [ "$ended" = 0 ] ||
+        printf 'ai-idle: ended %s idle session%s whose worktree is gone\n' \
+               "$ended" "$([ "$ended" = 1 ] || printf s)" >&2
+fi
+
 rows=$(
     for agent in claude antigravity copilot opencode kilo codex; do
         tmux -L "$agent" list-sessions \
@@ -47,6 +89,23 @@ rows=$(
         [ "$all" = 1 ] || [ "$idle" -ge "$min" ] || continue
         printf '%s\t%s\t%s\t%s\n' "$idle" "$agent" "$session" "$dir"
     done | sort -t$'\t' -k1,1nr)
+
+if [ "$tsv" = 1 ]; then
+    [ -z "$rows" ] || printf '%s\n' "$rows"
+    exit 0
+fi
+
+if [ "$join" = 1 ]; then
+    if [ -z "$rows" ]; then
+        printf 'ai-idle: no agent has been still for %sm or more\n' "$min" >&2
+        exit 1
+    fi
+    IFS=$'\t' read -r idle agent session dir <<<"${rows%%$'\n'*}"
+    printf 'ai-idle: joining %s %s, still for %sm, in %s\n' \
+           "$agent" "$session" "$idle" "${dir/#$HOME/\~}" >&2
+    # Its own tmux server, so leave whatever tmux this is run from out of it.
+    exec env -u TMUX tmux -L "$agent" attach-session -t "=$session"
+fi
 
 if [ "$names" = 1 ]; then
     [ -z "$rows" ] || cut -f3 <<<"$rows"

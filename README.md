@@ -558,7 +558,13 @@ logged to `~/.cache/ai-auto.log` and passed over for a day
 
 `ai-idle` lists every agent, of any kind, whose screen has not changed for 30
 minutes (`-m`), longest first, with the worktree it is in; `-a` lists the busy
-ones too, and `-s` prints only the session names, for scripts.
+ones too, and `-s` prints only the session names, for scripts.  `ai-idle -j`
+attaches the terminal to the one idle longest; in Emacs `C-c a J`
+(`ai-idle-join`) shows it there, and `C-c a I` (`M-x ai-idle`) lists them all,
+longest idle first, to join one with `RET` (the keys are `ai-tmux-list`'s);
+`C-u` first, on either, asks how many minutes count as idle.  Each run first ends the idle sessions whose worktree has been removed,
+since there is nothing left to go back to (`--keep-dead` leaves them); busy
+ones are never touched.
 
 ### Cleaning up worktrees
 

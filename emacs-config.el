@@ -2232,6 +2232,106 @@ Killing an agent's buffer only detaches from tmux; this stops the agent."
         (ai-tmux--kill (nth 0 session) (nth 1 session)))
       (revert-buffer))))
 
+(defun ai-idle--minutes ()
+  "Minutes still that count as idle: AI_AUTO_IDLE, or 30."
+  (string-to-number (or (getenv "AI_AUTO_IDLE") "30")))
+
+(defun ai-idle--read-minutes ()
+  "With a prefix argument, read how many minutes still count as idle."
+  (and current-prefix-arg
+       (read-number "Idle for at least (minutes): " (ai-idle--minutes))))
+
+(defun ai-idle--sessions (&optional minutes)
+  "The agents still for MINUTES or more, longest first, as ai-idle has them.
+
+Each element is (IDLE AGENT NAME DIRECTORY), IDLE in whole minutes.
+ai-idle first ends any idle session whose worktree has been removed,
+and says so on stderr, which is dropped here."
+  (let ((idle (or (executable-find "ai-idle")
+                  (user-error "ai-idle is not on PATH; run install-scripts"))))
+    (delq nil
+          (mapcar (lambda (line)
+                    (pcase (split-string line "\t")
+                      (`(,still ,agent ,name ,dir)
+                       (list (string-to-number still) agent name dir))))
+                  (process-lines-ignore-status
+                   idle "--tsv" "--min"
+                   (number-to-string (or minutes (ai-idle--minutes))))))))
+
+(defun ai-idle--human (minutes)
+  "MINUTES as 45m, 6h12m or 8d3h, as ai-idle prints them."
+  (cond ((>= minutes 1440) (format "%dd%dh" (/ minutes 1440) (/ (% minutes 1440) 60)))
+        ((>= minutes 60) (format "%dh%02dm" (/ minutes 60) (% minutes 60)))
+        (t (format "%dm" minutes))))
+
+(defun ai-idle-join (&optional minutes)
+  "Show the agent that has been idle longest in this Emacs.
+
+Idle is as ai-idle has it: a screen still for MINUTES or more, 30 unless
+AI_AUTO_IDLE says otherwise -- finished, or waiting on you.  ai-idle
+first ends any idle session whose worktree has been removed.  With a
+prefix argument, read MINUTES.  The shell's `ai-idle --join' does the
+same in a terminal; `ai-idle' lists them all to pick from."
+  (interactive (list (ai-idle--read-minutes)))
+  (pcase-let ((`(,still ,agent ,name ,dir)
+               (or (car (ai-idle--sessions minutes))
+                   (user-error "No agent has been idle that long"))))
+    (message "%s %s, idle %s, in %s" agent name (ai-idle--human still)
+             (abbreviate-file-name dir))
+    (ai-tmux--attach (list agent name dir nil))))
+
+(defvar ai-idle-list-buffer-name "*AI idle*"
+  "Name of the buffer `ai-idle' lists the idle agents in.")
+
+(defvar-local ai-idle--list-minutes nil
+  "The minutes still this list counts as idle; nil for the default.")
+
+(defun ai-idle--list-refresh ()
+  "Re-read the idle agents from ai-idle, longest idle first."
+  (setq tabulated-list-entries
+        (mapcar (lambda (session)
+                  (pcase-let ((`(,still ,agent ,name ,dir) session))
+                    (list (list agent name dir nil)
+                          (vector (ai-idle--human still)
+                                  agent
+                                  name
+                                  (abbreviate-file-name dir)))))
+                (ai-idle--sessions ai-idle--list-minutes))))
+
+(define-derived-mode ai-idle-list-mode ai-tmux-list-mode "AI idle"
+  "Major mode for the list of idle agents, longest idle first.
+
+The keys are `ai-tmux-list-mode's: RET to join one, k, d and x to end
+them, g to re-read the list.
+
+\\{ai-idle-list-mode-map}"
+  (setq tabulated-list-format
+        [("Idle" 8 nil) ("Agent" 12 t) ("Session" 38 t) ("Directory" 0 t)])
+  (remove-hook 'tabulated-list-revert-hook #'ai-tmux-list--refresh t)
+  (add-hook 'tabulated-list-revert-hook #'ai-idle--list-refresh nil t)
+  (tabulated-list-init-header))
+
+;;;###autoload
+(defun ai-idle (&optional minutes)
+  "List the agents that have gone idle, longest first, to join one.
+
+Idle is as the shell's ai-idle has it: a screen still for MINUTES or
+more, 30 unless AI_AUTO_IDLE says otherwise -- finished, or waiting on
+you.  With a prefix argument, read MINUTES.  Any idle session whose
+worktree has been removed is ended first.
+
+\\<ai-idle-list-mode-map>\\[ai-tmux-list-attach] joins the one at point,
+\\[ai-tmux-list-kill] ends it and \\[revert-buffer] re-reads the list.
+`ai-idle-join' goes straight to the first."
+  (interactive (list (ai-idle--read-minutes)))
+  (let ((buffer (get-buffer-create ai-idle-list-buffer-name)))
+    (with-current-buffer buffer
+      (ai-idle-list-mode)
+      (setq ai-idle--list-minutes minutes)
+      (ai-idle--list-refresh)
+      (tabulated-list-print))
+    (pop-to-buffer buffer)))
+
 ;;;###autoload
 (defun ai-tmux-list ()
   "List every agent's background tmux sessions, the way ibuffer lists buffers.
@@ -4328,6 +4428,8 @@ starts the agent, \\`C-c a x w' cuts a worktree, and so on.")
     ;; Across every agent.
     (define-key map "i" #'ai-tmux-list)
     (define-key map "j" #'ai-tmux-switch)
+    (define-key map "J" #'ai-idle-join)
+    (define-key map "I" #'ai-idle)
     (define-key map "d" #'claude-dwim)
     (define-key map "D" #'agy-dwim)
     ;; Claude keeps claude-code.el's own map on C-c c; this is only the way in.
