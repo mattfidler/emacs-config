@@ -532,7 +532,7 @@ of it newer than its last commit; that is where `ai-issue-prompt` and
 holds no slot either: it has stopped, most likely on a question for you, and
 another is started beside it.  `ai-idle` lists those.
 
-Nothing is started while memory is short: once 50% of it is in use (`--mem`,
+Nothing is started while memory is short: once 75% of it is in use (`--mem`,
 `AI_AUTO_MEM`), a pass starts nothing more.  `ai-auto --stop` ends every agent
 it started, keeping their worktrees and conversations, and lists them in
 `~/.cache/ai-auto.paused`; later passes resume those first, as memory allows,

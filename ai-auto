@@ -57,7 +57,7 @@
 # Starting alternates between the repositories so each gets a turn.
 #
 # Nothing is started while the computer is short of memory: once --mem per
-# cent of it is in use (50 by default), a pass starts nothing more.  --stop
+# cent of it is in use (75 by default), a pass starts nothing more.  --stop
 # ends every agent ai-auto has started, to give the memory back; their
 # worktrees, branches and conversations are kept, and each is listed in
 # AI_AUTO_PAUSED.  Those are picked up again first, before any new work, once
@@ -73,7 +73,7 @@
 #       --total        the limits are across all repositories (default: per repository)
 #       --idle MIN     an agent still for MIN minutes is idle (default 30)
 #       --mem PCT      start nothing once PCT per cent of memory is in use
-#                      (default 50; 100 for no limit)
+#                      (default 75; 100 for no limit)
 #       --stop         end the agents ai-auto started, to resume later; start
 #                      nothing
 #       --oldest       take the oldest issues and pull requests first
@@ -118,7 +118,7 @@ FIX_ON=$(printf '%s\n' ${AI_AUTO_FIX_ON:-conflicts ci changes} | jq -R . | jq -s
 AGENT=claude
 
 idle_limit=${AI_AUTO_IDLE:-30} max_issues=3 max_prs=3 max_fixes=2 per_repo=1 oldest=0 loop=0 interval=15
-pop=0 dry=0 status=0 stop=0 mem_limit=${AI_AUTO_MEM:-50}
+pop=0 dry=0 status=0 stop=0 mem_limit=${AI_AUTO_MEM:-75}
 
 die()  { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
 say()  { printf '%s\n' "$*"; }
