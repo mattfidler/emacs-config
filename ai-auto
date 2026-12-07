@@ -41,6 +41,12 @@
 # spinner all the time, so it never looks idle.  --status lists the idle ones,
 # and ai-idle lists every agent that has gone still.
 #
+# An idle agent whose work is finished is ended, each pass, so it gives its
+# memory back: on an issue that is closed or has its pull request, or on a
+# pull request that is closed, merged, or reviewed with nothing left to fix.
+# Its worktree, branch and conversation are kept.  One that is still busy is
+# left to finish.
+#
 # Which issues are taken: open ones with no worktree yet that no one else is
 # on (see ai_ask_issue_claims in ai-ask), with no pull request from issue-<N>,
 # that ask for one task.  An issue is left alone as triage or tracking when
@@ -57,7 +63,12 @@
 # Starting alternates between the repositories so each gets a turn.
 #
 # Nothing is started while the computer is short of memory: once --mem per
-# cent of it is in use (75 by default), a pass starts nothing more.  --stop
+# cent of it is in use (70 by default), the idle agents are paused, the one
+# idle longest first, until there is room again -- ended as --stop ends them,
+# and listed in AI_AUTO_PAUSED, but not resumed by ai-auto, since an agent that
+# went still is as like as not waiting on you: claude-issue or claude-pr picks
+# its conversation back up when you want it, and --status lists them.  Only
+# if there is still no room does a pass start nothing more.  --stop
 # ends every agent ai-auto has started, to give the memory back; their
 # worktrees, branches and conversations are kept, and each is listed in
 # AI_AUTO_PAUSED.  Those are picked up again first, before any new work, once
@@ -73,7 +84,7 @@
 #       --total        the limits are across all repositories (default: per repository)
 #       --idle MIN     an agent still for MIN minutes is idle (default 30)
 #       --mem PCT      start nothing once PCT per cent of memory is in use
-#                      (default 75; 100 for no limit)
+#                      (default 70; 100 for no limit)
 #       --stop         end the agents ai-auto started, to resume later; start
 #                      nothing
 #       --oldest       take the oldest issues and pull requests first
@@ -94,8 +105,8 @@
 #   AI_AUTO_SKIP_LABELS  regexp for a label meaning not a task
 #   AI_AUTO_IDLE         default for --idle
 #   AI_AUTO_MEM          default for --mem
-#   AI_AUTO_PAUSED       agents --stop ended, to resume (default
-#                        ~/.cache/ai-auto.paused)
+#   AI_AUTO_PAUSED       agents --stop ended, to resume, and idle ones paused for
+#                        memory (default ~/.cache/ai-auto.paused)
 #   AI_AUTO_LOG          log of what was started (default ~/.cache/ai-auto.log)
 #   AI_AUTO_FIX_ON       what a fix agent is started for, of conflicts, ci and
 #                        changes (default "conflicts ci changes")
@@ -118,7 +129,7 @@ FIX_ON=$(printf '%s\n' ${AI_AUTO_FIX_ON:-conflicts ci changes} | jq -R . | jq -s
 AGENT=claude
 
 idle_limit=${AI_AUTO_IDLE:-30} max_issues=3 max_prs=3 max_fixes=2 per_repo=1 oldest=0 loop=0 interval=15
-pop=0 dry=0 status=0 stop=0 mem_limit=${AI_AUTO_MEM:-75}
+pop=0 dry=0 status=0 stop=0 mem_limit=${AI_AUTO_MEM:-70}
 
 die()  { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
 say()  { printf '%s\n' "$*"; }
@@ -212,9 +223,11 @@ single_task_filter='
 
 declare -A busy_issues busy_prs busy_fixes     # repo -> count
 declare -a busy_lines idle_lines
+declare -a idle_agents finished_agents         # tab-separated, see at_work
 declare -A cand_issues cand_prs cand_fixes     # repo -> newline list of numbers
 declare -A fix_why fix_last                    # repo#n -> problems, last commit
 declare -A standing                            # repo -> where its PRs stand
+declare -A held                                # repo -> "kind n" paused while idle
 
 # What is wrong with a pull request, as the words its fix agent is asked
 # about: PROBLEMS is a comma-separated list of conflicts, ci and changes.
@@ -249,6 +262,14 @@ idle_for() {
     printf '%d' $(( ($(date +%s) - act) / 60 ))
 }
 
+# Note the agent of KIND on REPO#N in DIR as finished, for WHY, to be ended --
+# once it is idle: one still busy is left to finish what it is saying.
+finished() {
+    local kind=$1 repo=$2 n=$3 d=$4 why=$5
+    [ "$(idle_for "$d")" -ge "$idle_limit" ] || return 0
+    finished_agents+=("$repo"$'\t'"$kind"$'\t'"$n"$'\t'"$d"$'\t'"$why")
+}
+
 # Count the agent of KIND on REPO#N in DIR as at work, unless it is idle.
 at_work() {
     local kind=$1 repo=$2 n=$3 d=$4 idle line
@@ -256,6 +277,7 @@ at_work() {
     line=$(printf '%-6s %s#%s  idle %sm  %s' "$kind" "$repo" "$n" "$idle" "$d")
     if [ "$idle" -ge "$idle_limit" ]; then
         idle_lines+=("$line")
+        idle_agents+=("$idle"$'\t'"$repo"$'\t'"$kind"$'\t'"$n"$'\t'"$d")
         return
     fi
     busy_lines+=("$line")
@@ -301,11 +323,17 @@ survey_repo() {
         if [[ $b =~ ^$repo-issue([0-9]+)$ ]]; then
             n=${BASH_REMATCH[1]}
             ai_ask_agent_running "$d" || continue
-            jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$issues" >/dev/null || continue
+            if ! jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$issues" >/dev/null; then
+                finished issue "$repo" "$n" "$d" "the issue is closed"
+                continue
+            fi
             # Finished once any pull request for it is on GitHub, open,
             # merged or closed: from issue-<N>, or any part of its stack.
-            jq -e --arg re "^issue-$n(-part[0-9]+)?\$" 'any(.[]; .headRefName | test($re))' \
-               <<<"$heads" >/dev/null && continue
+            if jq -e --arg re "^issue-$n(-part[0-9]+)?\$" 'any(.[]; .headRefName | test($re))' \
+                  <<<"$heads" >/dev/null; then
+                finished issue "$repo" "$n" "$d" "its pull request is up"
+                continue
+            fi
             at_work issue "$repo" "$n" "$d"
         elif [[ $b =~ ^$repo-.*pr([0-9]+)$ ]]; then
             n=${BASH_REMATCH[1]}
@@ -317,6 +345,10 @@ survey_repo() {
                 at_work pr "$repo" "$n" "$d"
             elif [ -n "${fix_why[$repo#$n]-}" ]; then
                 at_work fix "$repo" "$n" "$d"
+            elif jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$prs" >/dev/null; then
+                finished pr "$repo" "$n" "$d" "reviewed, with nothing left to fix"
+            else
+                finished pr "$repo" "$n" "$d" "the pull request is closed or merged"
             fi
         fi
     done < <(git -C "$root" worktree list --porcelain | sed -n 's/^worktree //p')
@@ -324,9 +356,22 @@ survey_repo() {
     # Paused agents to resume, ahead of anything new: still open, not
     # finished, and with no agent back at work on them.  The rest are done
     # with, and dropped from the list.
-    local kind dir resume_issues= resume_prs= resume_fixes=
-    while read -r -u 3 kind n dir; do
+    local kind dir flag resume_issues= resume_prs= resume_fixes=
+    held[$repo]=
+    while read -r -u 3 kind n dir flag; do
         if ai_ask_agent_running "$dir"; then unpause "$repo" "$kind" "$n"; continue; fi
+        # Paused for being idle: kept off every list below until you pick it
+        # back up yourself, or its work is finished.
+        if [ "$flag" = idle ]; then
+            case $kind in
+                issue) jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$issues" >/dev/null &&
+                       ! jq -e --arg re "^issue-$n(-part[0-9]+)?\$" \
+                            'any(.[]; .headRefName | test($re))' <<<"$heads" >/dev/null ;;
+                *)     jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$prs" >/dev/null ;;
+            esac && [ -d "$dir" ] && { held[$repo]+="$kind $n"$'\n'; continue; }
+            unpause "$repo" "$kind" "$n"
+            continue
+        fi
         case $kind in
             issue)
                 if [ -d "$dir" ] &&
@@ -363,7 +408,9 @@ survey_repo() {
             | .[] | \"\(.number)\t\(.title)\"" <<<"$issues" |
             ai_ask_unstarted "$root" issue |
             while IFS= read -r line; do
-                skipped "$repo" issue "${line%%$'\t'*}" || printf '%s\n' "$line"
+                skipped "$repo" issue "${line%%$'\t'*}" && continue
+                grep -qx "issue ${line%%$'\t'*}" <<<"${held[$repo]}" && continue
+                printf '%s\n' "$line"
             done)
 
     # Pull requests to take: not drafts, not reviewed, no agent in their
@@ -388,6 +435,7 @@ survey_repo() {
             d=$(ai_ask_existing "$root" pr "$number" "$wts") || d=
             [ -n "$d" ] && ai_ask_agent_running "$d" && continue
             skipped "$repo" pr "$number" && continue
+            grep -qE "^(pr|fix) $number\$" <<<"${held[$repo]}" && continue
             grep -qx "$number" <<<"$resume_prs" && continue
             awk -v d="$d" -v b="branch refs/heads/$head" '
                 /^worktree / { w = substr($0, 10) }
@@ -413,6 +461,7 @@ survey_repo() {
             [ -n "$d" ] && ai_ask_agent_running "$d" &&
                 [ "$(idle_for "$d")" -lt "$idle_limit" ] && continue
             skipped "$repo" fix "$number" && continue
+            grep -qE "^(pr|fix) $number\$" <<<"${held[$repo]}" && continue
             grep -q "^$number"$'\t' <<<"$resume_fixes" && continue
             fixed_already "$repo" "$number" "${fix_last[$repo#$number]}" "$why" && continue
             awk -v d="$d" -v b="branch refs/heads/$head" '
@@ -438,7 +487,7 @@ skip() { printf '%s %s %s %s %s\n' "$(date +%s)" "$1" "$2" "$3" "$4" >>"$SKIP_FI
 # Agents --stop ended, as lines of "repo kind number dir".
 paused_in() {
     [ -f "$PAUSED" ] || return 0
-    awk -v r="$1" '$1 == r { print $2, $3, $4 }' "$PAUSED"
+    awk -v r="$1" '$1 == r { print $2, $3, $4, $5 }' "$PAUSED"
 }
 unpause() {
     [ -f "$PAUSED" ] || return 0
@@ -450,6 +499,39 @@ unpause() {
 mem_used() {
     awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 }
          END { printf "%d", (t - a) * 100 / t }' /proc/meminfo
+}
+
+# End the agent in worktree DIR, keeping its worktree and conversation.
+end_agent() {
+    tmux -L "$AGENT" kill-session -t "=$(ai_ask_session "$1")" 2>/dev/null
+}
+
+# End the idle agents whose work is finished: see the top.
+end_finished() {
+    local entry repo kind n d why
+    for entry in "${finished_agents[@]}"; do
+        IFS=$'\t' read -r repo kind n d why <<<"$entry"
+        if [ "$dry" = 1 ]; then say "would end: $kind $repo#$n in $d ($why)"; continue; fi
+        end_agent "$d" && note "ended $kind $repo#$n in $d: finished, $why"
+    done
+}
+
+# While memory is at or over the limit, pause the idle agents, the one idle
+# longest first, giving each a moment to let its memory go.  They are listed
+# in $PAUSED as idle, not to be resumed by ai-auto.
+make_room() {
+    local idle repo kind n d
+    [ "$(mem_used)" -ge "$mem_limit" ] || return 0
+    while IFS=$'\t' read -r idle repo kind n d; do
+        [ -n "$d" ] || continue
+        [ "$dry" = 1 ] || [ "$(mem_used)" -ge "$mem_limit" ] || break
+        if [ "$dry" = 1 ]; then say "would pause (if memory still short): $kind $repo#$n in $d, idle ${idle}m"; continue; fi
+        end_agent "$d" || continue
+        unpause "$repo" "$kind" "$n"
+        printf '%s %s %s %s idle\n' "$repo" "$kind" "$n" "$d" >>"$PAUSED"
+        note "paused $kind $repo#$n in $d: idle ${idle}m, memory short (not resumed by ai-auto)"
+        sleep 3
+    done < <(printf '%s\n' "${idle_agents[@]}" | sort -t$'\t' -k1,1nr)
 }
 
 # End every agent ai-auto started that is still running, keeping its
@@ -654,9 +736,9 @@ fill() {
 
 pass() {
     full=0
-    busy_lines=() idle_lines=()
+    busy_lines=() idle_lines=() idle_agents=() finished_agents=()
     busy_issues=() busy_prs=() busy_fixes=() cand_issues=() cand_prs=() cand_fixes=()
-    fix_why=() fix_last=() standing=()
+    fix_why=() fix_last=() standing=() held=()
     local repo
     for repo in "${REPOS[@]}"; do survey_repo "$repo"; done
 
@@ -669,7 +751,9 @@ pass() {
         [ ${#busy_lines[@]} -gt 0 ] && printf '  %s\n' "${busy_lines[@]}" || say "  none"
         say "Memory: $(mem_used)% in use; starting stops at ${mem_limit}%"
         say "Paused, to resume first:"
-        [ -s "$PAUSED" ] && sed 's/^/  /' "$PAUSED" || say "  none"
+        grep -v ' idle$' "$PAUSED" 2>/dev/null | sed 's/^/  /' | grep . || say "  none"
+        say "Paused while idle, for you to pick back up (claude-issue / claude-pr):"
+        grep ' idle$' "$PAUSED" 2>/dev/null | sed 's/ idle$//; s/^/  /' | grep . || say "  none"
         say "Idle, not counted (still for ${idle_limit}m or more):"
         [ ${#idle_lines[@]} -gt 0 ] && printf '  %s\n' "${idle_lines[@]}" || say "  none"
         for repo in "${REPOS[@]}"; do
@@ -681,6 +765,8 @@ pass() {
             printf '%s\n' "${cand_prs[$repo]}" | sed '/^$/d' | head -5 | sed 's/^/  #/'
         done
     fi
+    end_finished
+    make_room
     # Nearest the end of the line first: fixing what is reviewed, then
     # reviewing, and only then opening more pull requests from issues.
     fill fix "$max_fixes" cand_fixes busy_fixes

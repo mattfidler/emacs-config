@@ -146,7 +146,7 @@ and `ai-idle`, look after the agents once they are running.
 | `ai-pr` | `~/.local/bin/{claude,antigravity,copilot,opencode,kilo,codex}-pr` | checks a pull request out into a worktree of its own and starts an agent in it |
 | `ai-issue` | `~/.local/bin/{claude,antigravity,copilot,opencode,kilo,codex}-issue` | cuts a worktree for an issue, starts an agent in it and asks it to fix the issue through to a pull request |
 | `ai-ask` | `~/.local/bin/ai-ask` | sourced by `ai-pr` and `ai-issue`: the session name, the not-yet-started list, and typing the request in once the agent is waiting |
-| `ai-auto` | `~/.local/bin/ai-auto` | keeps up to two claude agents fixing reviewed pull requests, three reviewing pull requests and three fixing issues in each of nlmixr2est, rxode2 and rxode2lincmt, starting new ones in Emacs as others finish |
+| `ai-auto` | `~/.local/bin/ai-auto` | keeps up to two claude agents fixing reviewed pull requests, three reviewing pull requests and three fixing issues in each of nlmixr2est, rxode2 and rxode2lincmt, starting new ones in Emacs as others finish, ending finished ones and pausing idle ones when memory is short |
 | `ai-idle` | `~/.local/bin/ai-idle` | lists the agents whose screens have gone still -- finished, or waiting on you -- longest idle first |
 
 They are linked into `~/.local/bin`, not copied, so they stay in step with
@@ -530,10 +530,17 @@ An issue's agent is done once a pull request for it -- from `issue-<N>` or any
 of it newer than its last commit; that is where `ai-issue-prompt` and
 `ai-pr-prompt` end.  An agent still for 30 minutes (`--idle`, `AI_AUTO_IDLE`)
 holds no slot either: it has stopped, most likely on a question for you, and
-another is started beside it.  `ai-idle` lists those.
+another is started beside it.  `ai-idle` lists those.  An idle agent whose work
+is finished -- its issue closed or its pull request up, or its pull request
+closed, merged, or reviewed with nothing left to fix -- is ended each pass, to
+give its memory back; its worktree and conversation are kept.
 
-Nothing is started while memory is short: once 75% of it is in use (`--mem`,
-`AI_AUTO_MEM`), a pass starts nothing more.  `ai-auto --stop` ends every agent
+Once 70% of memory is in use (`--mem`, `AI_AUTO_MEM`), each pass pauses the
+idle agents, the one idle longest first, until there is room again.  They are
+listed in `~/.cache/ai-auto.paused` but not resumed by `ai-auto`, since an agent
+gone still is most likely waiting on you: `claude-issue` or `claude-pr` picks the
+conversation back up when you want it, and `ai-auto --status` lists them.  Only
+if that leaves no room does a pass start nothing more.  `ai-auto --stop` ends every agent
 it started, keeping their worktrees and conversations, and lists them in
 `~/.cache/ai-auto.paused`; later passes resume those first, as memory allows,
 with `claude --continue`, and drop the ones that finished meanwhile.
