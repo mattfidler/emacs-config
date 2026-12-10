@@ -2395,22 +2395,42 @@ Killing an agent's buffer only detaches from tmux; this stops the agent."
   (and current-prefix-arg
        (read-number "Idle for at least (minutes): " (ai-idle--minutes))))
 
+(defun ai-idle--parse (lines &optional host)
+  "The (IDLE AGENT NAME DIRECTORY HOST) of LINES, as ai-idle --tsv prints them."
+  (delq nil
+        (mapcar (lambda (line)
+                  (pcase (split-string line "\t")
+                    (`(,still ,agent ,name ,dir)
+                     (list (string-to-number still) agent name dir host))))
+                lines)))
+
 (defun ai-idle--sessions (&optional minutes)
   "The agents still for MINUTES or more, longest first, as ai-idle has them.
 
-Each element is (IDLE AGENT NAME DIRECTORY), IDLE in whole minutes.
-ai-idle first ends any idle session whose worktree has been removed,
-and says so on stderr, which is dropped here."
+Each element is (IDLE AGENT NAME DIRECTORY HOST), IDLE in whole minutes
+and HOST nil on this machine, or the machine of `ai-tmux-hosts' the agent
+runs on: each of the others is asked over ssh, and one that does not
+answer is left out with a message.  ai-idle first ends any idle session
+whose worktree has been removed, and says so on stderr, which is dropped
+here."
   (let ((idle (or (executable-find "ai-idle")
-                  (user-error "ai-idle is not on PATH; run install-scripts"))))
-    (delq nil
-          (mapcar (lambda (line)
-                    (pcase (split-string line "\t")
-                      (`(,still ,agent ,name ,dir)
-                       (list (string-to-number still) agent name dir))))
-                  (process-lines-ignore-status
-                   idle "--tsv" "--min"
-                   (number-to-string (or minutes (ai-idle--minutes))))))))
+                  (user-error "ai-idle is not on PATH; run install-scripts")))
+        (min (number-to-string (or minutes (ai-idle--minutes)))))
+    (sort (append
+           (ai-idle--parse (process-lines-ignore-status idle "--tsv" "--min" min))
+           (mapcan
+            (lambda (host)
+              (with-temp-buffer
+                (if (eq 0 (ai-tmux--ssh
+                           host (list t nil)
+                           (concat "export PATH=$HOME/.local/bin:$PATH; "
+                                   "ai-idle --tsv --min " min)))
+                    (ai-idle--parse (split-string (buffer-string) "\n" t) host)
+                  (message "ai-idle: %s did not answer; its agents are not listed"
+                           (ai-tmux--host-name host))
+                  nil)))
+            (ai-tmux--remote-hosts)))
+          (lambda (a b) (> (car a) (car b))))))
 
 (defun ai-idle--human (minutes)
   "MINUTES as 45m, 6h12m or 8d3h, as ai-idle prints them."
@@ -2422,17 +2442,18 @@ and says so on stderr, which is dropped here."
   "Show the agent that has been idle longest in this Emacs.
 
 Idle is as ai-idle has it: a screen still for MINUTES or more, 30 unless
-AI_AUTO_IDLE says otherwise -- finished, or waiting on you.  ai-idle
-first ends any idle session whose worktree has been removed.  With a
+AI_AUTO_IDLE says otherwise -- finished, or waiting on you -- on this
+machine or another of `ai-tmux-hosts'.  ai-idle first ends any idle
+session whose worktree has been removed.  With a
 prefix argument, read MINUTES.  The shell's `ai-idle --join' does the
 same in a terminal; `ai-idle' lists them all to pick from."
   (interactive (list (ai-idle--read-minutes)))
-  (pcase-let ((`(,still ,agent ,name ,dir)
+  (pcase-let ((`(,still ,agent ,name ,dir ,host)
                (or (car (ai-idle--sessions minutes))
                    (user-error "No agent has been idle that long"))))
-    (message "%s %s, idle %s, in %s" agent name (ai-idle--human still)
-             (abbreviate-file-name dir))
-    (ai-tmux--attach (list agent name dir nil))))
+    (message "%s %s on %s, idle %s, in %s" agent name (ai-tmux--host-name host)
+             (ai-idle--human still) (abbreviate-file-name dir))
+    (ai-tmux--attach (list agent name dir nil host))))
 
 (defvar ai-idle-list-buffer-name "*AI idle*"
   "Name of the buffer `ai-idle' lists the idle agents in.")
@@ -2444,9 +2465,10 @@ same in a terminal; `ai-idle' lists them all to pick from."
   "Re-read the idle agents from ai-idle, longest idle first."
   (setq tabulated-list-entries
         (mapcar (lambda (session)
-                  (pcase-let ((`(,still ,agent ,name ,dir) session))
-                    (list (list agent name dir nil)
+                  (pcase-let ((`(,still ,agent ,name ,dir ,host) session))
+                    (list (list agent name dir nil host)
                           (vector (ai-idle--human still)
+                                  (ai-tmux--host-name host)
                                   agent
                                   name
                                   (abbreviate-file-name dir)))))
@@ -2460,7 +2482,7 @@ them, g to re-read the list.
 
 \\{ai-idle-list-mode-map}"
   (setq tabulated-list-format
-        [("Idle" 8 nil) ("Agent" 12 t) ("Session" 38 t) ("Directory" 0 t)])
+        [("Idle" 8 nil) ("Host" 14 t) ("Agent" 12 t) ("Session" 38 t) ("Directory" 0 t)])
   (remove-hook 'tabulated-list-revert-hook #'ai-tmux-list--refresh t)
   (add-hook 'tabulated-list-revert-hook #'ai-idle--list-refresh nil t)
   (tabulated-list-init-header))
@@ -2471,7 +2493,9 @@ them, g to re-read the list.
 
 Idle is as the shell's ai-idle has it: a screen still for MINUTES or
 more, 30 unless AI_AUTO_IDLE says otherwise -- finished, or waiting on
-you.  With a prefix argument, read MINUTES.  Any idle session whose
+you.  The other machines of `ai-tmux-hosts' are asked too, over ssh,
+and an agent there is joined, or ended, where it runs.  With a prefix
+argument, read MINUTES.  Any idle session whose
 worktree has been removed is ended first.
 
 \\<ai-idle-list-mode-map>\\[ai-tmux-list-attach] joins the one at point,

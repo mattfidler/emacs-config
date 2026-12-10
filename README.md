@@ -604,7 +604,9 @@ their names match `AI_IDLE_OTHER` (an extended regexp, `^(ferx|nlme)-` by
 default, the same as `ai-tmux-other-session-regexp` in Emacs).  `ai-idle -j`
 attaches the terminal to the one idle longest; in Emacs `C-c a J`
 (`ai-idle-join`) shows it there, and `C-c a I` (`M-x ai-idle`) lists them all,
-longest idle first, to join one with `RET` (the keys are `ai-tmux-list`'s);
+longest idle first, to join one with `RET` (the keys are `ai-tmux-list`'s).
+Both ask the other machines of `ai-tmux-hosts` over ssh too, so the list has a
+Host column, and an agent there is joined or ended where it runs;
 `C-u` first, on either, asks how many minutes count as idle.  Each run first ends the idle sessions whose worktree has been removed,
 since there is nothing left to go back to (`--keep-dead` leaves them); busy
 ones are never touched.
