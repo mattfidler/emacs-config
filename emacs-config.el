@@ -2111,11 +2111,13 @@ too: a machine that answers and then hangs gives up after twice
 
 Each element is (ACTIVITY AGENT NAME DIRECTORY ATTACHED), as
 `ai-tmux--all-sessions' builds them here, the default server's narrowed
-by `ai-tmux-other-session-regexp'.  One ssh call asks every server; a
-machine that cannot be reached gives none."
+by `ai-tmux-other-session-regexp'.  One ssh call asks every server,
+after ending the sessions there with no directory left; a machine that
+cannot be reached gives none."
   (let* ((sockets (append (mapcar #'car ai-tmux-agents) '("default")))
          (script
-          (concat "for s in " (mapconcat #'shell-quote-argument sockets " ")
+          (concat "PATH=$HOME/.local/bin:$PATH ai-idle --prune >/dev/null 2>&1; "
+                  "for s in " (mapconcat #'shell-quote-argument sockets " ")
                   "; do tmux -L \"$s\" ls -F \"$s\t#{session_name}\t"
                   "#{session_path}\t#{session_attached}\t#{session_activity}\""
                   " 2>/dev/null; done; exit 0"))
@@ -2136,6 +2138,12 @@ machine that cannot be reached gives none."
                                   (not (equal attached "0")))))))
                   lines))))
 
+(defun ai-tmux--prune ()
+  "End this machine's agent sessions with no directory left, as ai-idle does.
+Nothing when ai-idle is not installed."
+  (when-let* ((idle (executable-find "ai-idle")))
+    (call-process idle nil nil nil "--prune")))
+
 (defun ai-tmux--all-sessions ()
   "Return every agent's background sessions, most recently used first.
 
@@ -2145,7 +2153,12 @@ server the session lives on -- one list across every agent in
 remember which agent left it.  The sessions of the default tmux server
 that `ai-tmux-other-session-regexp' matches come in as on \"default\".
 HOST is nil for a session on this machine, and otherwise the machine of
-`ai-tmux-hosts' it runs on."
+`ai-tmux-hosts' it runs on.
+
+Each machine first ends its sessions with no directory left -- every pane
+in a directory that has been removed -- with `ai-idle --prune', so they
+neither take up the machine nor the list."
+  (ai-tmux--prune)
   (mapcar #'cdr
           (sort (append
                  (mapcan (lambda (agent)

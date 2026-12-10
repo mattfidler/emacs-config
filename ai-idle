@@ -14,10 +14,12 @@
 # too, as agent "default".  --join goes
 # straight back to the one idle longest, as `C-c a J' does in Emacs.
 #
-# An idle agent whose worktree has been removed -- every pane of its session
-# sitting in a directory that is gone -- has nothing left to go back to, so
-# each run ends those sessions first (--keep-dead to leave them), saying so on
-# stderr.  A busy one is never touched.
+# An agent with no directory left -- every pane of its session in a directory
+# that has been removed, or with its program exited -- has nothing to go
+# back to, and only takes up the machine, so each run ends those sessions
+# first, idle or not (--keep-dead to leave them), saying so on stderr.
+# --prune does only that and lists nothing; Emacs runs it on each machine
+# whenever it lists the sessions.
 #
 # The other machines of AI_HOSTS (see ai-ask) are asked too, over ssh, so the
 # list has a HOST column and --join goes to the agent idle longest on any of
@@ -40,7 +42,9 @@
 #                   scripts, and Emacs)
 #   -j, --join      attach this terminal to the agent idle longest
 #   -H, --here      ask only this machine, not the others of AI_HOSTS
-#       --keep-dead do not end idle sessions whose worktree has been removed
+#       --keep-dead do not end the sessions with no directory left
+#       --prune     only end the sessions with no directory left, on this
+#                   machine, and list nothing
 #   -h, --help
 #
 # Environment:
@@ -51,7 +55,7 @@
 
 set -uo pipefail
 
-min=${AI_AUTO_IDLE:-30} all=0 names=0 tsv=0 join=0 keep_dead=0 here=0
+min=${AI_AUTO_IDLE:-30} all=0 names=0 tsv=0 join=0 keep_dead=0 here=0 prune=0
 while [ $# -gt 0 ]; do
     case $1 in
         -m|--min)      min=${2:?}; shift ;;
@@ -61,6 +65,7 @@ while [ $# -gt 0 ]; do
         -j|--join)     join=1 ;;
         -H|--here)     here=1 ;;
         --keep-dead)   keep_dead=1 ;;
+        --prune)       prune=1 ;;
         -h|--help)     sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
         *)             printf 'ai-idle: unknown option %s (see --help)\n' "$1" >&2
                        exit 2 ;;
@@ -69,7 +74,7 @@ while [ $# -gt 0 ]; do
 done
 case $min in ''|*[!0-9]*) printf 'ai-idle: --min takes whole minutes\n' >&2; exit 2 ;; esac
 
-[ "$names" = 0 ] && [ "$tsv" = 0 ] || here=1
+[ "$names" = 0 ] && [ "$tsv" = 0 ] && [ "$prune" = 0 ] || here=1
 
 # The machines, what to call them, and running things on them, from ai-ask
 # beside this script; without it there is only this machine.
@@ -102,30 +107,47 @@ sessions() {
              2>/dev/null | awk -F'\t' -v re="$other" '$2 ~ re'
 }
 
-# Whether every pane of SESSION on tmux server AGENT is in a removed directory.
-dead() {
-    local agent=$1 session=$2 path any=0
-    while IFS= read -r path; do
-        any=1
-        case $path in *' (deleted)') ;; *) return 1 ;; esac
-    done < <(tmux -L "$agent" list-panes -s -t "=$session" \
-                  -F '#{pane_current_path}' 2>/dev/null)
-    [ "$any" = 1 ]
+# The sessions with no directory left, one a line as SERVER and NAME, tab
+# separated: every pane either in a directory that has been removed -- as
+# /proc has it, "PATH (deleted)" -- or with its program exited.  A path tmux
+# could not read just then (empty, as for a moment while sudo runs) is taken
+# as alive, and no directory is looked at, so a hung mount cannot hang this.
+# One list-panes a server, whatever the number of sessions.
+dead_sessions() {
+    local server session path gone line
+    for server in claude antigravity copilot opencode kilo codex default; do
+        tmux -L "$server" list-panes -a \
+             -F "#{pane_dead}	#{session_name}	#{pane_current_path}" 2>/dev/null |
+            while IFS= read -r line; do
+                gone=${line%%$'\t'*} line=${line#*$'\t'}
+                session=${line%%$'\t'*} path=${line#*$'\t'}
+                case $gone:$path in
+                    1:*|*' (deleted)') printf 'dead\t%s\n' "$session" ;;
+                    *)                 printf 'live\t%s\n' "$session" ;;
+                esac
+            done |
+            awk -F'\t' -v server="$server" '
+                $1 == "live" { live[$2] = 1 } { seen[$2] = 1 }
+                END { for (s in seen) if (!live[s]) print server "\t" s }'
+    done | if [ -n "$other" ]; then
+        awk -F'\t' -v re="$other" '$1 != "default" || $2 ~ re'
+    else
+        awk -F'\t' '$1 != "default"'
+    fi
 }
 
 if [ "$keep_dead" = 0 ]; then
     ended=0
-    while IFS=$'\t' read -r agent session act _; do
+    while IFS=$'\t' read -r agent session; do
         [ -n "$session" ] || continue
-        [ $(( (now - act) / 60 )) -ge "$min" ] || continue
-        dead "$agent" "$session" || continue
         tmux -L "$agent" kill-session -t "=$session" 2>/dev/null &&
             ended=$((ended + 1))
-    done < <(sessions)
+    done < <(dead_sessions)
     [ "$ended" = 0 ] ||
-        printf 'ai-idle: ended %s idle session%s whose worktree is gone\n' \
+        printf 'ai-idle: ended %s session%s with no directory left\n' \
                "$ended" "$([ "$ended" = 1 ] || printf s)" >&2
 fi
+[ "$prune" = 0 ] || exit 0
 
 rows=$(
     sessions | while IFS=$'\t' read -r agent session act dir; do

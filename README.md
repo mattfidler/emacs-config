@@ -610,9 +610,11 @@ attaches the terminal to the one idle longest; in Emacs `C-c a J`
 longest idle first, to join one with `RET` (the keys are `ai-tmux-list`'s).
 Both ask the other machines of `ai-tmux-hosts` over ssh too, so the list has a
 Host column, and an agent there is joined or ended where it runs;
-`C-u` first, on either, asks how many minutes count as idle.  Each run first ends the idle sessions whose worktree has been removed,
-since there is nothing left to go back to (`--keep-dead` leaves them); busy
-ones are never touched.
+`C-u` first, on either, asks how many minutes count as idle.  Each run first ends the sessions with no directory left -- every pane in
+a directory that has been removed, or with its program exited -- idle or not, since there is nothing left
+to go back to and they only take up the machine (`--keep-dead` leaves them);
+`ai-idle --prune` does only that, and `ai-tmux-list`, `ai-tmux-switch` and
+`ai-idle` in Emacs run it on each machine every time they list the sessions.
 
 ### Cleaning up worktrees
 
