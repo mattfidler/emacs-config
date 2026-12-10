@@ -58,7 +58,10 @@
 #   - it says it depends on, or is blocked by, another issue.
 #
 # Which pull requests are taken: open ones that are not drafts, that you have
-# not reviewed since their last commit, and that have no agent at work on them.
+# not reviewed since their last commit, that no one has claimed -- said in a
+# comment in the last AI_AUTO_CLAIM_DAYS days (14) that they are reviewing it
+# ("Starting a review of this PR", as the agents say), and not submitted a
+# review since -- and that have no agent at work on them.
 #
 # Starting alternates between the repositories so each gets a turn.
 #
@@ -130,6 +133,8 @@
 #   AI_HOSTS             the machines the agents are shared between (see ai-ask)
 #   AI_HOST_NAMES        what to call them, "host=name ..."
 #                        (default "192.168.1.193=sys76 192.168.1.7=dev1")
+#   AI_AUTO_CLAIM_DAYS   how long an "I'm reviewing this" holds a
+#                        pull request back from review (default 14)
 #   AI_AUTO_START_COST   how much less free a machine counts for each agent
 #                        started on it this pass (default 5)
 #
@@ -146,6 +151,7 @@ SKIP_LABELS=${AI_AUTO_SKIP_LABELS:-'question|discussion|wontfix|won.t fix|duplic
 LOG=${AI_AUTO_LOG:-$HOME/.cache/ai-auto.log}
 PAUSED=${AI_AUTO_PAUSED:-$HOME/.cache/ai-auto.paused}
 FIXED=${AI_AUTO_FIXED:-$HOME/.cache/ai-auto.fixed}
+CLAIM_DAYS=${AI_AUTO_CLAIM_DAYS:-14}
 FIX_ON=$(printf '%s\n' ${AI_AUTO_FIX_ON:-conflicts ci changes} | jq -R . | jq -sc .)
 AGENT=claude
 
@@ -183,7 +189,7 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-case $max_issues$max_prs$max_fixes$interval$idle_limit$mem_limit in *[!0-9]*) die "counts and minutes are whole numbers" ;; esac
+case $max_issues$max_prs$max_fixes$interval$idle_limit$mem_limit$CLAIM_DAYS in *[!0-9]*) die "counts and minutes are whole numbers" ;; esac
 
 for cmd in gh jq tmux emacsclient; do
     command -v "$cmd" >/dev/null 2>&1 || die "$cmd is not installed"
@@ -198,8 +204,14 @@ mkdir -p -- "$(dirname -- "$LOG")"
 # ------------------------------------------------------------------ GitHub
 
 # The open pull requests of ROOT as a JSON array of {number, createdAt, draft,
-# head, last, reviewed, problems}: reviewed is whether $me has submitted a
-# review since the last commit, last that commit's date, and problems what is
+# head, last, reviewed, claimed, problems}: reviewed is whether $me has
+# submitted a review since the last commit, last that commit's date, claimed
+# who has said in a comment in the last AI_AUTO_CLAIM_DAYS days that they are
+# reviewing it (ai_ask_review_claim in ai-ask) and not submitted a review since
+# -- commits since do not undo it, as the agent pushes its fixes before its
+# review -- empty when no one has -- and
+# problems what is.  A claim of $me's own counts too: it is how an agent, on
+# either machine, says it has started a review.
 # wrong with it, of those in AI_AUTO_FIX_ON -- "conflicts" with what it targets
 # (GitHub's UNKNOWN, still working it out, is not counted), "ci" checks
 # failing, a reviewer asking for "changes".  A hand-written query: gh pr list
@@ -219,14 +231,25 @@ open_prs() {
               commits(last: 1) { nodes { commit {
                 committedDate statusCheckRollup { state } } } }
               reviews(last: 30) { nodes { author { login } submittedAt } }
+              comments(last: 50) { nodes { author { login } body createdAt } }
             }
           }
         }
       }' 2>/dev/null |
-        jq -s --arg me "$me" --argjson fixon "$FIX_ON" '[.[].data.repository.pullRequests.nodes[]
+        jq -s --arg me "$me" --argjson fixon "$FIX_ON" --arg claim "$ai_ask_review_claim" \
+           --arg since "$(date -u -d "-${CLAIM_DAYS} days" +%FT%TZ)" '[.[].data.repository.pullRequests.nodes[]
             | (.commits.nodes[0].commit.committedDate // "") as $last
             | (.commits.nodes[0].commit.statusCheckRollup.state // "") as $ci
+            | .reviews.nodes as $reviews
             | {number, createdAt, draft: .isDraft, head: .headRefName, last: $last,
+               claimed: ([.comments.nodes[]
+                          | (.author.login // "") as $who
+                          | .createdAt as $when
+                          | select($who != "" and $when >= $since
+                                   and (.body | test($claim; "i"))
+                                   and (any($reviews[]; .author.login == $who
+                                                        and .submittedAt >= $when) | not))
+                          | $who] | unique | join(",")),
                reviewed: any(.reviews.nodes[]; .author.login == $me
                                               and .submittedAt >= $last),
                problems: [ (if .mergeable == "CONFLICTING" then "conflicts" else empty end),
@@ -500,7 +523,9 @@ survey_repo() {
                     | "\(.number)\t\(.last)\t\(.problems | join(","))"' <<<"$prs")
     standing[$repo]=$(jq -r '
         def n(f): [.[] | select(f)] | length;
-        "\(length) open: \(n(.draft)) draft, \(n((.draft or .reviewed) | not)) to review, " +
+        "\(length) open: \(n(.draft)) draft, \(n((.draft or .reviewed or .claimed != "") | not)) to review, " +
+        "\(n(((.draft or .reviewed) | not) and .claimed != "")) claimed" +
+        "\([.[] | select(((.draft or .reviewed) | not) and .claimed != "") | " #\(.number) \(.claimed)"] | join(",")), " +
         "\(n(.reviewed and (.draft | not) and (.problems | length > 0))) to fix " +
         "(\(n(.reviewed and (.draft | not) and (.problems | index("conflicts")))) conflicts, " +
         "\(n(.reviewed and (.draft | not) and (.problems | index("ci")))) ci, " +
@@ -620,7 +645,7 @@ survey_repo() {
     local number head
     cand_prs[$repo]=$resume_prs$(
         jq -r --argjson oldest "$oldest" '
-            [ .[] | select((.draft or .reviewed) | not) ]
+            [ .[] | select((.draft or .reviewed or .claimed != "") | not) ]
             | sort_by(.createdAt) | if $oldest == 1 then . else reverse end
             | .[] | "\(.number)\t\(.head)"' <<<"$prs" |
         while IFS=$'\t' read -r number head; do

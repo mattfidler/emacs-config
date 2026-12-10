@@ -266,6 +266,15 @@ ai_ask_unstarted() {
 ai_ask_claim="\b(i'?m|i am|i'?ll|i will|i'?ve|i have|we'?re|we are)\b[^.
 ]{0,40}\b(working on|work on|taking|take this|picking|pick this|looking into|look into|starting|started|on it|fix(ing)? (this|it))|^\s*/?(claim|assign me|take)\b"
 
+# A comment on a pull request that says its author is reviewing it: "I'm
+# reviewing this", "I'll take a look", "Starting a review" and the like -- but
+# not "I'm addressing the review comments", which the pull request's own author
+# says, and which would hold it back from review.  Matched without regard to
+# case.
+ai_ask_review_claim="\b(i'?m|i am|i'?ll|i will|we'?re|we are|we'?ll|we will)\b[^.
+]{0,40}\b(review(ing)? (this|it|the (pr|pull request|change|changes|code|diff|patch))\b|tak(e|ing) a look\b|look(ing)? (at|over|through) (this|it)\b|going through (this|it)\b)|\bstart(ing|ed)? (a|an|the|my|our)\b[^.
+]{0,30}\breview\b(?! (fix|fixes|comment|comments|item|items|finding|findings|feedback|suggestion|suggestions))|^\s*/claim\b"
+
 # The branches named as ai-issue names them, issue-<N> or issue-<N>-part<K>, on
 # the remotes of the repository whose main worktree is ROOT that are someone
 # else's, one remote/branch a line.  One is the user's own when there is a

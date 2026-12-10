@@ -147,6 +147,7 @@ and `ai-idle`, look after the agents once they are running.
 | `ai-issue` | `~/.local/bin/{claude,antigravity,copilot,opencode,kilo,codex}-issue` | cuts a worktree for an issue, starts an agent in it and asks it to fix the issue through to a pull request |
 | `ai-ask` | `~/.local/bin/ai-ask` | sourced by `ai-pr` and `ai-issue`: the session name, the not-yet-started list, and typing the request in once the agent is waiting |
 | `ai-auto` | `~/.local/bin/ai-auto` | keeps up to two claude agents fixing reviewed pull requests, three reviewing pull requests and three fixing issues in each of nlmixr2est, rxode2 and rxode2lincmt, starting new ones in Emacs as others finish, ending finished ones and pausing idle ones when memory is short |
+| `claude-review` | `~/.local/bin/claude-review` | starts claude reviewing the unclaimed pull requests of rxode2 and nlmixr2est, each on the machine with the most free |
 | `ai-idle` | `~/.local/bin/ai-idle` | lists the agents whose screens have gone still -- finished, or waiting on you -- longest idle first |
 
 They are linked into `~/.local/bin`, not copied, so they stay in step with
@@ -241,6 +242,12 @@ each other one over ssh, which has to log in without a password
 another machine is attached to and ended over ssh, the agent staying where it
 runs; one that does not answer within `ai-tmux-host-timeout` seconds is left out
 with a message.
+
+The startup dashboard shows how busy each of those machines is, one line each
+under the init info: its 1, 5 and 15 minute load against its processors, and
+the share of its memory in use.  A load past the processors, or memory at the
+75% `ai-auto` stops starting agents at, is highlighted; a machine that does not
+answer says so.  `g` in the dashboard reads them again.
 
 `claude-issue` and `claude-pr` place a new worktree the same way `ai-auto`
 does: an issue or pull request whose worktree is on the other machine goes
@@ -570,9 +577,12 @@ two or more items, a bullet list of other issues, a title or label saying
 triage, tracking, epic, meta, roadmap and the like (`AI_AUTO_SKIP_WORDS`), a
 label such as question or wontfix (`AI_AUTO_SKIP_LABELS`), or a body saying it
 depends on or is blocked by another issue.  Pull requests are the open ones
-that are not drafts, that you have not reviewed since their last commit, and
-whose branch is not checked out -- or being rebased -- in some other worktree,
-since gh cannot check a branch out twice.
+that are not drafts, that you have not reviewed since their last commit, that
+no one has claimed -- said in a comment in the last 14 days
+(`AI_AUTO_CLAIM_DAYS`) that they are reviewing it, as the agents' "Starting a
+review of this PR" does, with no review from them since -- and whose branch is
+not checked out -- or being rebased -- in some other worktree, since gh cannot
+check a branch out twice.
 
 The worktree, the checkout and the prompt's details are all worked out on the
 shell first; Emacs is asked only to open the agent's buffer, with
@@ -596,6 +606,13 @@ own Emacs; `ai-tmux-list` on either machine shows it.  Ending, pausing and
 whose `ai-auto` is too old to (`git pull` there), is left out with a warning,
 its paused agents kept as they are, and nothing new is started that pass:
 it may have an agent on any of the candidates.
+
+`claude-review` is `ai-auto` for reviews alone, in rxode2 and nlmixr2est
+(`AI_REVIEW_REPOS`): one pass that starts claude on the pull requests no one has
+claimed, each on the machine its worktree is on or else the one with the most
+free, keeping up to 3 at work in each repository (`claude-review 5` for 5,
+`--total` for across both).  `-n` says what it would start; any other option is
+`ai-auto`'s.
 
 `ai-idle` lists every agent, of any kind, whose screen has not changed for 30
 minutes (`-m`), longest first, with the worktree it is in; `-a` lists the busy

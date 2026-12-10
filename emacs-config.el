@@ -289,7 +289,17 @@
                           (registers . 5)))
   (setq dashboard-set-init-info t)
   (setq dashboard-set-footer nil)
-  (setq dashboard-set-navigator t))
+  (setq dashboard-set-navigator t)
+  ;; How busy each machine of `ai-tmux-hosts' is, under the init info.
+  (setq dashboard-startupify-list
+        (mapcan (lambda (item)
+                  (if (eq item 'dashboard-insert-init-info)
+                      (list item 'dashboard-insert-newline
+                            'ai-machines-dashboard-insert)
+                    (list item)))
+                (seq-remove (lambda (item)
+                              (eq item 'ai-machines-dashboard-insert))
+                            dashboard-startupify-list))))
 
 (use-package dirvish
   :ensure t
@@ -2105,6 +2115,46 @@ too: a machine that answers and then hangs gives up after twice
   (apply #'call-process "timeout" nil destination nil
          (number-to-string (* 2 ai-tmux-host-timeout)) "ssh"
          (append (ai-tmux--ssh-args host) (list command))))
+
+(defconst ai-machines--load-command
+  (concat "read a b c _ </proc/loadavg; "
+          "echo \"$a $b $c $(nproc) $(awk '/^MemTotal:/{t=$2} "
+          "/^MemAvailable:/{a=$2} END{print int((t-a)*100/t)}' /proc/meminfo)\"")
+  "Prints the 1, 5 and 15 minute load, the processors and the memory % used.")
+
+(defun ai-machines--load (host)
+  "How busy HOST of `ai-tmux-hosts' is, or nil when it does not answer.
+As (LOAD1 LOAD5 LOAD15 CPUS MEMORY-PERCENT-USED)."
+  (with-temp-buffer
+    (when (eq 0 (if (ai-tmux--local-host-p host)
+                    (call-process shell-file-name nil (list t nil) nil
+                                  shell-command-switch ai-machines--load-command)
+                  (ai-tmux--ssh host (list t nil) ai-machines--load-command)))
+      (let ((fields (mapcar #'string-to-number (split-string (buffer-string)))))
+        (and (= (length fields) 5) fields)))))
+
+(defun ai-machines--describe (host)
+  "One line on how busy HOST is, for the dashboard.
+The load is in `warning' when it is past the processors, and the memory
+when it is past the 75% ai-auto stops starting agents at."
+  (let ((name (ai-tmux--host-name (and (not (ai-tmux--local-host-p host)) host)))
+        (load (ai-machines--load host)))
+    (if (not load)
+        (concat (propertize name 'face 'bold) " "
+                (propertize "not answering" 'face 'warning))
+      (pcase-let ((`(,one ,five ,fifteen ,cpus ,mem) load))
+        (concat (propertize name 'face 'bold)
+                (format "  load %s %.2f %.2f / %d cpus,  memory "
+                        (propertize (format "%.2f" one) 'face
+                                    (if (> one cpus) 'warning 'default))
+                        five fifteen cpus)
+                (propertize (format "%d%%" mem) 'face
+                            (if (>= mem 75) 'warning 'default)))))))
+
+(defun ai-machines-dashboard-insert ()
+  "Insert how busy each machine of `ai-tmux-hosts' is, one a line, centered."
+  (dashboard-insert-center
+   (mapconcat #'ai-machines--describe ai-tmux-hosts "\n")))
 
 (defun ai-tmux--host-sessions (host)
   "Every agent's sessions on the other machine HOST, in no particular order.

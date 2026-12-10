@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# claude-review -- start claude reviewing the pull requests no one has claimed,
+# in rxode2 and nlmixr2est, each on whichever machine has the most free.
+#
+# One pass of ai-auto that starts review agents only: no issues and no fixes.
+# The pull requests it takes are the open ones that are not drafts, that you
+# have not reviewed since their last commit, that no one has claimed -- said in
+# a comment in the last AI_AUTO_CLAIM_DAYS days (14) that they are reviewing
+# it, "Starting a review of this PR" as the agents say, with no review from
+# them since -- and that have no agent at work on them, on either machine.
+# Each is started as claude-pr starts it, in its own worktree, on the machine
+# where that worktree already is or else on the one of AI_HOSTS (sys76 and dev1)
+# with the most memory or processor free; nothing is started on a machine past
+# --mem per cent of its memory in use (75).
+#
+# N is how many review agents to keep at work in each repository, those
+# already at work counting towards it (default 3); --total makes it N across
+# both.  Being ai-auto, a pass also ends finished agents and pauses idle ones
+# when memory is short; see ai-auto --help.  Any other option is ai-auto's:
+# -n says what would be started, --status lists where things stand, --loop
+# keeps going.
+#
+# Usage: claude-review [N] [ai-auto options...]
+#
+# Environment:
+#   AI_REVIEW_REPOS  the repositories (default "rxode2 nlmixr2est")
+#   and ai-auto's: AI_AUTO_CLAIM_DAYS, AI_AUTO_MEM, AI_HOSTS, ...
+
+set -uo pipefail
+
+n=3
+if [[ ${1-} =~ ^[0-9]+$ ]]; then n=$1; shift; fi
+case ${1-} in
+    -h|--help) sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
+esac
+
+auto=$(command -v ai-auto) ||
+    auto=$(dirname -- "$(readlink -f -- "$0")")/ai-auto
+[ -x "$auto" ] || { printf 'claude-review: ai-auto is not installed\n' >&2; exit 1; }
+
+AI_AUTO_REPOS=${AI_REVIEW_REPOS:-rxode2 nlmixr2est} \
+    exec "$auto" --issues 0 --fixes 0 --prs "$n" "$@"
