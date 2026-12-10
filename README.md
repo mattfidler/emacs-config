@@ -148,6 +148,7 @@ and `ai-idle`, look after the agents once they are running.
 | `ai-ask` | `~/.local/bin/ai-ask` | sourced by `ai-pr` and `ai-issue`: the session name, the not-yet-started list, and typing the request in once the agent is waiting |
 | `ai-auto` | `~/.local/bin/ai-auto` | keeps up to two claude agents fixing reviewed pull requests, three reviewing pull requests and three fixing issues in each of nlmixr2est, rxode2 and rxode2lincmt, starting new ones in Emacs as others finish, ending finished ones and pausing idle ones when memory is short |
 | `claude-review` | `~/.local/bin/claude-review` | starts claude reviewing the unclaimed pull requests of rxode2 and nlmixr2est, each on the machine with the most free |
+| `claude-resume` | `~/.local/bin/claude-resume` | picks back up the issues whose agent was ended before it opened a pull request, on the machine their work is on |
 | `ai-idle` | `~/.local/bin/ai-idle` | lists the agents whose screens have gone still -- finished, or waiting on you -- longest idle first |
 
 They are linked into `~/.local/bin`, not copied, so they stay in step with
@@ -613,6 +614,28 @@ claimed, each on the machine its worktree is on or else the one with the most
 free, keeping up to 3 at work in each repository (`claude-review 5` for 5,
 `--total` for across both).  `-n` says what it would start; any other option is
 `ai-auto`'s.
+
+`claude-resume` picks back up the issues whose agent was ended part way -- a
+restart, a killed tmux server, a session ended for memory -- before it opened a
+pull request, which nothing else does: `ai-auto` takes only issues with no
+worktree yet.  It looks on both machines for open issues with no pull request
+(none from an `issue-<N>...` branch, closing it, or naming `#N`) and no agent at
+work, that have something to carry on from: a worktree with commits the trunk
+lacks or changes to its files not committed, a claude conversation had in its directory, or
+your `issue-<N>` branch on origin.  An empty worktree, made and never worked in,
+does not count.  Each is resumed on the machine with its work, else its
+conversation, else the one with the most free, through `ai-auto --start-here`:
+a claude with a conversation there continues it, asked to settle what it left
+open first.  `claude-resume -n` lists them and where each would go; it resumes
+the newest 3 by default, `-m N` for N, `-a` for all there is room for, or name
+them (`claude-resume rxode2#1714 1223`).  Nothing starts on a machine past 75% of
+its memory in use (`--mem`), nor at all while a machine does not answer, and
+what it starts is in `ai-auto`'s log, so `ai-auto --stop` ends it too.
+
+A worktree made again for an issue -- by `claude-issue`, `ai-auto` or
+`claude-resume` -- checks out origin's `issue-<N>` when there is one, rather
+than start the branch over from the trunk, so work pushed from a worktree since
+removed, or from the other machine, is carried on.
 
 `ai-idle` lists every agent, of any kind, whose screen has not changed for 30
 minutes (`-m`), longest first, with the worktree it is in; `-a` lists the busy

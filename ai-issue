@@ -144,6 +144,12 @@ if [ -e "$worktree" ]; then
     printf 'Re-using existing worktree %s\n' "$worktree"
 elif git -C "$root" show-ref --verify --quiet "refs/heads/$branch"; then
     git -C "$root" worktree add -- "$worktree" "$branch" || exit
+elif git -C "$root" ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+    # Pushed from a worktree since removed, or from the other machine: carry
+    # that work on rather than start the branch over from the trunk.
+    git -C "$root" fetch origin "$branch" || die "could not fetch origin/$branch"
+    git -C "$root" worktree add --track -b "$branch" -- "$worktree" \
+        "origin/$branch" || exit
 else
     # Cut from the trunk as origin has it now, not from HEAD: the fix is going
     # to be merged back there.

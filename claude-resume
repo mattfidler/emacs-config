@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+# claude-resume -- pick back up the issues whose work was left off before a
+# pull request was made.
+#
+# A claude working on an issue can be ended part way -- the machine restarted,
+# its tmux server killed, the session ended to give memory back -- and nothing
+# starts it again: ai-auto takes only issues with no worktree yet, and the
+# issue has one.  Its work sits in a worktree, a conversation, or a branch
+# pushed to GitHub, with no pull request ever opened.  This finds those, on
+# every machine of AI_HOSTS (sys76 and dev1), and starts claude on each again.
+#
+# An issue is suspended when it is open, no pull request has ever been made
+# for it -- from a branch issue-<N>..., closing it, or naming #N in its title or
+# body, in any state -- no agent is at work in any of its
+# worktrees on any machine, and there is something to carry on from:
+#   - a worktree <repo>-issue<N> (or -part<K>) on either machine with work in
+#     it: commits the trunk does not have, or changes to tracked files not yet
+#     committed -- one made and never worked in does not count,
+#   - a claude conversation had in that directory on either machine, or
+#   - a branch issue-<N> on origin whose last commit is yours.
+#
+# Each is resumed on the machine with its work, else the one with its
+# conversation, else one with its worktree, else the one with the most free -- as claude-issue does it,
+# through ai-auto --start-here there: a worktree that is gone is made again,
+# from origin's issue-<N> when origin has one; a claude with a conversation
+# there continues it (claude --continue), asked to settle what it left open
+# and then carry on; and one without is asked to fix the issue, which carries
+# on from the commits already on the branch.  Nothing is started on a machine
+# past --mem per cent of its memory in use, and nothing at all while a machine
+# does not answer, since its worktrees could not be seen.
+#
+# Started ones are logged in ai-auto's log, so ai-auto --stop ends them too.
+#
+# Usage: claude-resume [-n] [-a | -m N] [--mem PCT] [ISSUE...]
+#   ISSUE           resume only these: N, #N or REPO#N (default: all of them,
+#                   newest first, up to --max)
+#   -n, --dry-run   list the suspended issues and where each would resume;
+#                   start nothing
+#   -m, --max N     resume at most N (default 3)
+#   -a, --all       resume every one there is room for
+#       --mem PCT   start nothing on a machine past PCT per cent of its memory
+#                   in use (default 75, or AI_AUTO_MEM)
+#   -h, --help
+#
+# Environment:
+#   AI_RESUME_REPOS  the repositories under AI_AUTO_SRC (default AI_AUTO_REPOS,
+#                    or "nlmixr2est rxode2 rxode2lincmt")
+#   AI_AUTO_SRC      where they are checked out (default ~/src)
+#   AI_HOSTS, AI_HOST_NAMES  the machines, and what to call them; see ai-ask
+
+set -uo pipefail
+
+PROG=claude-resume
+die() { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+say() { printf '%s\n' "$*"; }
+
+max=3 dry=0 mem_limit=${AI_AUTO_MEM:-75} picks=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        -n|--dry-run) dry=1 ;;
+        -m|--max)     max=${2:?}; shift ;;
+        -a|--all)     max=100000 ;;
+        --mem)        mem_limit=${2:?}; shift ;;
+        -h|--help)    sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
+        -*)           die "unknown option $1 (see --help)" ;;
+        *)            picks+=("${1#\#}") ;;
+    esac
+    shift
+done
+case $max$mem_limit in *[!0-9]*) die "--max and --mem take whole numbers" ;; esac
+
+for cmd in gh jq git; do
+    command -v "$cmd" >/dev/null 2>&1 || die "$cmd is not installed"
+done
+ask=$(command -v ai-ask) || ask=$(dirname -- "$(readlink -f -- "$0")")/ai-ask
+[ -r "$ask" ] || die "ai-ask is not installed (run install-scripts in emacs-config)"
+# shellcheck source=ai-ask
+. "$ask"
+
+SRC=${AI_AUTO_SRC:-$HOME/src}
+read -r -a REPOS <<<"${AI_RESUME_REPOS:-${AI_AUTO_REPOS:-nlmixr2est rxode2 rxode2lincmt}}"
+LOG=${AI_AUTO_LOG:-$HOME/.cache/ai-auto.log}
+
+# ------------------------------------------------------------------ machines
+
+# What one machine has of REPOS..., one a line, tab separated:
+#   W REPO DIR RUN WORK   each issue worktree: whether an agent is in it, as
+#                         ai-auto --worktrees has it, and whether it holds any
+#                         work -- commits the trunk does not have, or changes
+#                         not committed -- as 1 or 0
+#   H PROJECT             each claude project directory with a conversation in
+#                         it, by its name
+# A worktree made and never worked in is not work left off.  Run here, or sent
+# to another machine with declare -f.
+survey_here() {
+    local repo d dir branch there run idle work trunk rows
+    for repo in "$@"; do
+        # An ai-auto that cannot say -- too old to know --worktrees, or missing
+        # -- fails the survey, rather than look like a machine with nothing on.
+        rows=$(ai-auto --worktrees "$repo" 2>/dev/null) || return 1
+        while IFS=$'\t' read -r dir branch there run idle; do
+            [[ ${dir##*/} =~ ^$repo-issue[0-9]+(-part[0-9]+)?$ ]] || continue
+            work=0
+            if [ "$run" = 0 ] && [ -d "$dir" ]; then
+                trunk=$(git -C "$dir" rev-parse -q --verify origin/HEAD ||
+                        git -C "$dir" rev-parse -q --verify origin/main ||
+                        git -C "$dir" rev-parse -q --verify origin/master)
+                # Commits first: much quicker than status in a big worktree.
+                if { [ -n "$trunk" ] &&
+                     [ "$(git -C "$dir" rev-list --count "$trunk..HEAD" 2>/dev/null)" != 0 ]; } ||
+                   [ -n "$(git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null | head -1)" ]
+                then work=1
+                fi
+            fi
+            printf 'W\t%s\t%s\t%s\t%s\n' "$repo" "$dir" "$run" "$work"
+        done <<<"$rows"
+    done
+    for d in "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*-issue[0-9]*; do
+        compgen -G "$d/*.jsonl" >/dev/null && printf 'H\t%s\n' "${d##*/}"
+    done
+    return 0
+}
+
+declare -A wt_hosts work_hosts hist_hosts busy   # REPO#N -> "host host ..." / 1
+down=()
+while IFS= read -r host; do
+    if ai_ask_host_here "$host"; then
+        rows=$(survey_here "${REPOS[@]}") || {
+            down+=("$host")
+            printf '%s: ai-auto --worktrees failed here; git pull and install-scripts\n' "$PROG" >&2
+            continue
+        }
+    elif ! rows=$(ai_ask_on "$host" 120 \
+                      "$(declare -f survey_here); survey_here ${REPOS[*]}" 2>/dev/null); then
+        down+=("$host")
+        printf '%s: %s did not answer, or its ai-auto is too old to say; its worktrees are not seen\n' \
+               "$PROG" "$(ai_ask_host_name "$host")" >&2
+        continue
+    fi
+    while IFS=$'\t' read -r tag a b run work; do
+        case $tag in
+            W)  # a = repo, b = dir
+                [[ ${b##*/} =~ ^$a-issue([0-9]+)(-part[0-9]+)?$ ]] || continue
+                key=$a#${BASH_REMATCH[1]}
+                [ "$run" = 1 ] && busy[$key]=1
+                [ "$work" = 1 ] && work_hosts[$key]+="$host "
+                # Only the first part's worktree is where the issue is resumed.
+                [ -z "${BASH_REMATCH[2]}" ] && wt_hosts[$key]+="$host " ;;
+            H)  # a = project directory name: the path, dashes for the rest
+                for repo in "${REPOS[@]}"; do
+                    [[ $a =~ -src-$repo-issue([0-9]+)$ ]] &&
+                        hist_hosts[$repo#${BASH_REMATCH[1]}]+="$host "
+                done ;;
+        esac
+    done <<<"$rows"
+done < <(ai_ask_hosts)
+
+# ------------------------------------------------------------------ GitHub
+
+# REPO#N candidates, newest first, as "repo<TAB>n<TAB>why".
+candidates() {
+    local repo root email open linked branches n ref key why
+    for repo in "${REPOS[@]}"; do
+        root=$SRC/$repo
+        [ -d "$root/.git" ] || { say "$repo: no checkout at $root; skipped" >&2; continue; }
+        email=$(git -C "$root" config user.email)
+        open=$(cd "$root" && gh issue list --state open --limit 1000 \
+                   --json number --jq '.[].number' 2>/dev/null) ||
+            { say "$repo: gh could not list its issues; skipped" >&2; continue; }
+        # The issues any pull request, in any state, is for: its branch named
+        # issue-<N>..., the issues it closes, or a #N in its title or body.
+        linked=$(cd "$root" && gh pr list --state all --limit 1000 \
+                     --json headRefName,title,body,closingIssuesReferences 2>/dev/null |
+                     jq -r '.[] | (.headRefName | capture("^issue-(?<n>[0-9]+)").n // empty),
+                                  (.closingIssuesReferences[]?.number),
+                                  ((.title + " " + (.body // "")) | scan("#([0-9]+)\\b")[])' |
+                     sort -u) ||
+            { say "$repo: gh could not list its pull requests; skipped" >&2; continue; }
+        [ -n "$linked" ] ||
+            { say "$repo: gh listed no pull requests; skipped" >&2; continue; }
+
+        # Your issue-<N> branches on origin: fetched, so whose they are is known.
+        git -C "$root" fetch -q origin \
+            '+refs/heads/issue-*:refs/remotes/origin/issue-*' 2>/dev/null
+        branches=$(git -C "$root" for-each-ref --format='%(refname:strip=3) %(authoremail)' \
+                       'refs/remotes/origin/issue-*' |
+                   awk -v me="<$email>" '$2 == me { print $1 }')
+
+        declare -A why_of=()
+        while IFS= read -r ref; do
+            [[ $ref =~ ^issue-([0-9]+)(-part[0-9]+)?$ ]] || continue
+            why_of[${BASH_REMATCH[1]}]+="branch $ref on origin, "
+        done <<<"$branches"
+        for key in "${!work_hosts[@]}"; do
+            [ "${key%%#*}" = "$repo" ] || continue
+            why_of[${key#*#}]+="work in its worktree on $(names ${work_hosts[$key]}), "
+        done
+        for key in "${!hist_hosts[@]}"; do
+            [ "${key%%#*}" = "$repo" ] || continue
+            why_of[${key#*#}]+="conversation on $(names ${hist_hosts[$key]}), "
+        done
+
+        for n in "${!why_of[@]}"; do
+            grep -qx "$n" <<<"$open" || continue
+            grep -qx "$n" <<<"$linked" && continue
+            [ -n "${busy[$repo#$n]-}" ] && continue
+            why=${why_of[$n]}
+            printf '%s\t%s\t%s\n' "$repo" "$n" "${why%, }"
+        done
+        unset why_of
+    done | sort -t$'\t' -k2,2nr
+}
+
+# The names of HOSTS..., comma separated, each once.
+names() {
+    local host out=
+    for host in $(printf '%s\n' "$@" | awk '!seen[$0]++'); do
+        out+="${out:+, }$(ai_ask_host_name "$host")"
+    done
+    printf '%s' "$out"
+}
+
+# Where to resume REPO#N, as "host mem_used": the machine with work in one of
+# its worktrees, else the one with its conversation, else one with its
+# worktree, empty, else the one with the most free.  Fails, printing why, when
+# that machine is past --mem or cannot be asked.
+place() {
+    local key=$1 host used _
+    read -r host _ <<<"${work_hosts[$key]-}"
+    [ -n "$host" ] || read -r host _ <<<"${hist_hosts[$key]-}"
+    [ -n "$host" ] || read -r host _ <<<"${wt_hosts[$key]-}"
+    if [ -z "$host" ]; then
+        read -r host used < <(ai_ask_freest) ||
+            { printf 'no machine answered'; return 1; }
+    else
+        read -r used _ < <(ai_ask_free "$host") ||
+            { printf '%s did not answer' "$(ai_ask_host_name "$host")"; return 1; }
+    fi
+    if [ "$used" -ge "$mem_limit" ]; then
+        printf '%s has %s%% of its memory in use' "$(ai_ask_host_name "$host")" "$used"
+        return 1
+    fi
+    printf '%s %s' "$host" "$used"
+}
+
+# ------------------------------------------------------------------ resume
+
+list=$(candidates)
+if [ ${#picks[@]} -gt 0 ]; then
+    list=$(while IFS=$'\t' read -r repo n why; do
+               [ -n "$n" ] || continue
+               for pick in "${picks[@]}"; do
+                   case $pick in
+                       "$n"|"$repo#$n") printf '%s\t%s\t%s\n' "$repo" "$n" "$why"; break ;;
+                   esac
+               done
+           done <<<"$list")
+    max=100000
+fi
+
+if [ -z "$list" ]; then
+    say "No suspended issues: each open one with work started has a pull request or an agent at work."
+    exit 0
+fi
+
+say "Suspended issues (open, no pull request, no agent at work):"
+while IFS=$'\t' read -r repo n why; do
+    say "  $repo#$n: $why"
+done <<<"$list"
+
+if [ ${#down[@]} -gt 0 ]; then
+    say "Starting nothing while $(names "${down[@]}") does not answer: it may have an agent on any of these."
+    exit 1
+fi
+
+started=0 status=0
+while IFS=$'\t' read -r repo n why; do
+    [ "$started" -lt "$max" ] || break
+    if ! where=$(place "$repo#$n"); then
+        say "not resuming $repo#$n: $where"
+        continue
+    fi
+    read -r host used <<<"$where"
+    if [ "$dry" = 1 ]; then
+        say "would resume $repo#$n on $(ai_ask_host_name "$host") (memory $used% used)"
+        started=$((started + 1))
+        continue
+    fi
+    # Your own work, so claude-issue is not to stop at a claim on the issue.
+    command="AI_AUTO_CLAIMS_ASKED=1 ai-auto --start-here $repo issue $n ''"
+    if ai_ask_host_here "$host"; then
+        out=$(timeout 700 bash -c "$command" 2>/dev/null)
+    else
+        out=$(ai_ask_on "$host" 700 "$command" 2>/dev/null)
+    fi
+    rc=$?
+    out=$(tail -n1 <<<"$out")
+    if [ "$rc" = 0 ] || [ "$rc" = 124 ]; then
+        printf '%s started claude-issue %s#%s in %s on %s\n' \
+               "$(date '+%F %T')" "$repo" "$n" "$out" "$host" >>"$LOG"
+        say "resumed $repo#$n in ${out/#$HOME/\~} on $(ai_ask_host_name "$host")"
+        started=$((started + 1))
+    else
+        say "could not resume $repo#$n on $(ai_ask_host_name "$host"): ${out:-ai-auto --start-here failed}"
+        status=1
+    fi
+done <<<"$list"
+
+remaining=$(( $(grep -c . <<<"$list") - started ))
+[ "$remaining" -le 0 ] || [ ${#picks[@]} -gt 0 ] ||
+    say "$remaining more left; claude-resume again, or -a for all there is room for."
+exit "$status"

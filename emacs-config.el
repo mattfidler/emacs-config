@@ -3192,8 +3192,9 @@ The worktree is ~/src/<repo>-issue<N>, a flat sibling of the repository
 like the pull request ones, on a branch issue-<N> cut from the freshly
 fetched trunk on origin -- not from whatever HEAD happens to be, since
 the fix is going to be merged back there.  An existing branch of that
-name is checked out rather than recreated, and an existing worktree is
-simply re-entered."
+name is checked out rather than recreated -- origin's, when only origin
+has one, pushed from a worktree since removed or from another machine --
+and an existing worktree is simply re-entered."
   (let* ((issue (ai-gh--number "an issue" issue))
          (root (directory-file-name (ai-pr--root)))
          (branch (concat "issue-" issue))
@@ -3205,6 +3206,11 @@ simply re-entered."
       (user-error "%s exists and is not a directory" worktree))
      ((ai-wt--branch-p root branch)
       (ai-wt--git root "worktree" "add" "--" worktree branch))
+     ((eq 0 (call-process "git" nil nil nil "-C" root "ls-remote" "--exit-code"
+                          "--heads" "origin" branch))
+      (ai-wt--git root "fetch" "origin" branch)
+      (ai-wt--git root "worktree" "add" "--track" "-b" branch
+                  "--" worktree (concat "origin/" branch)))
      (t
       (let ((trunk (ai-issue--target root)))
         (ai-wt--git root "fetch" "origin" trunk)
@@ -3430,31 +3436,41 @@ session is shown here, over ssh, once it is up."
                   (mapconcat #'shell-quote-argument
                              (list repo kind (format "%s" number) "") " "))))
     (message "Starting Claude on %s #%s on %s..." repo number name)
-    (make-process
-     :name "ai-auto-start-here"
-     :buffer output
-     :command (append '("ssh") (ai-tmux--ssh-args host) (list command))
-     :sentinel
-     (lambda (process _event)
-       (when (memq (process-status process) '(exit signal))
-         (let* ((lines (with-current-buffer output
-                         (split-string (buffer-string) "\n" t)))
-                (last (string-trim (or (car (last lines)) ""))))
-           (kill-buffer output)
-           (if (not (eq 0 (process-exit-status process)))
-               (message "Could not start Claude on %s #%s on %s: %s"
-                        repo number name last)
-             (let ((session (seq-find (lambda (session)
-                                        (and (equal (nth 1 session) "claude")
-                                             (equal (directory-file-name
-                                                     (or (nth 3 session) ""))
-                                                    (directory-file-name last))))
-                                      (ai-tmux--host-sessions host))))
-               (if session
-                   (ai-tmux--attach-remote
-                    (append (cdr session) (list host)))
-                 (message "Claude started in %s on %s; see `ai-tmux-list'"
-                          last name))))))))))
+    ;; This file is loaded without lexical-binding, so the sentinel cannot
+    ;; close over these: they ride on the process instead.
+    (process-put
+     (make-process
+      :name "ai-auto-start-here"
+      :buffer output
+      :command (append '("ssh") (ai-tmux--ssh-args host) (list command))
+      :sentinel #'ai-gh--start-remote-sentinel)
+     'ai-gh-start (list repo number name host))))
+
+(defun ai-gh--start-remote-sentinel (process _event)
+  "Once `ai-gh--start-remote''s PROCESS is done, show the agent it started.
+Its worktree is the last line ai-auto --start-here printed; the session
+there is attached to over ssh, or what went wrong is said."
+  (when (memq (process-status process) '(exit signal))
+    (pcase-let* ((`(,repo ,number ,name ,host) (process-get process 'ai-gh-start))
+                 (output (process-buffer process))
+                 (lines (and (buffer-live-p output)
+                             (with-current-buffer output
+                               (split-string (buffer-string) "\n" t))))
+                 (last (string-trim (or (car (last lines)) ""))))
+      (when (buffer-live-p output) (kill-buffer output))
+      (if (not (eq 0 (process-exit-status process)))
+          (message "Could not start Claude on %s #%s on %s: %s"
+                   repo number name last)
+        (let ((session (seq-find (lambda (session)
+                                   (and (equal (nth 1 session) "claude")
+                                        (equal (directory-file-name
+                                                (or (nth 3 session) ""))
+                                               (directory-file-name last))))
+                                 (ai-tmux--host-sessions host))))
+          (if session
+              (ai-tmux--attach-remote (append (cdr session) (list host)))
+            (message "Claude started in %s on %s; see `ai-tmux-list'"
+                     last name)))))))
 
 (defun ai-gh--text (text default number)
   "TEXT to ask about NUMBER, or DEFAULT of it when TEXT says nothing.

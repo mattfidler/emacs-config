@@ -788,8 +788,10 @@ el_str() {
 }
 
 # The worktree for issue NUMBER of ROOT, made as ai-issue makes it: issue-<N>
-# cut from the trunk as origin has it now.  Prints it, or the reason it could
-# not be made.
+# cut from the trunk as origin has it now -- or, when origin already has an
+# issue-<N>, that one, so work pushed from a worktree since removed, or from the
+# other machine, is carried on rather than started over.  Prints it, or the
+# reason it could not be made.
 issue_worktree() {
     local root=$1 number=$2 trunk branch wt out
     branch=issue-$number
@@ -799,6 +801,10 @@ issue_worktree() {
     [ -n "$trunk" ] || { printf 'cannot tell the trunk of %s' "$root"; return 1; }
     if git -C "$root" show-ref --verify --quiet "refs/heads/$branch"; then
         out=$(git -C "$root" worktree add -q -- "$wt" "$branch" 2>&1)
+    elif git -C "$root" ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+        out=$(git -C "$root" fetch -q origin "$branch" 2>&1 &&
+              git -C "$root" worktree add -q --track -b "$branch" -- "$wt" \
+                  "origin/$branch" 2>&1)
     else
         out=$(git -C "$root" fetch -q origin "$trunk" 2>&1 &&
               git -C "$root" worktree add -q --no-track -b "$branch" -- "$wt" \
