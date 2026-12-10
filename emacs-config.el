@@ -2148,7 +2148,7 @@ when it is past the 75% ai-auto stops starting agents at."
                         (propertize (format "%.2f" one) 'face
                                     (if (> one cpus) 'warning 'default))
                         five fifteen cpus)
-                (propertize (format "%d%%" mem) 'face
+                (propertize (format "%d%% used" mem) 'face
                             (if (>= mem 75) 'warning 'default)))))))
 
 (defun ai-machines-dashboard-insert ()
