@@ -33,8 +33,14 @@
 # it, and to say on the pull request that it is starting a review, so it is
 # clear who is.
 #
+# Before starting on one that has no agent at work on it here, the other
+# machines of AI_HOSTS are asked whether they have it: an agent's tmux session
+# named for it, or its worktree.  If one has, that is said, and it is started
+# here only if you say so.
+#
 # With no argument it lists the open pull requests you have not submitted a
-# review of since their last commit, and that no agent is at work on -- the
+# review of since their last commit, and that no agent is at work on, on any
+# machine -- the
 # ones there is still work to start on -- and asks which.  A comment of yours is
 # not a review, and a worktree left behind with no agent in it does not hide one.
 #
@@ -109,6 +115,14 @@ esac
 # Named for the pull request's branch as well as its number, so the directory
 # says what is in it.  One made before that -- <repo>-pr<N> -- is re-entered all
 # the same.
+# Another machine of AI_HOSTS may already have it: an agent reviewing it there
+# is not to be joined by a second one here.  Not asked when an agent is at work
+# on it here already, since that one is re-entered.
+if ! { worktree=$(ai_ask_existing "$root" pr "$pr") &&
+           ai_ask_agent_running "$worktree"; }; then
+    ai_ask_elsewhere_ok "$root" pr "$pr" || die "leaving #$pr to it"
+fi
+
 if worktree=$(ai_ask_existing "$root" pr "$pr"); then
     printf 'Re-using existing worktree %s\n' "$worktree"
 else

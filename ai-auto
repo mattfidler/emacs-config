@@ -895,10 +895,14 @@ start_here() {
     # yes-or-no-p answers no: nothing should ask, and no one is there to answer.
     # The machine is already chosen, so claude-issue and claude-pr are not to
     # choose it again (ai-gh-place-on-freest).
+    # Nor are they to ask the other machines whether one already has it
+    # (ai-gh--elsewhere-checked): this pass has seen every machine's worktrees
+    # and agents, or the Emacs that sent it here has asked already.
     # AI_AUTO_CLAIMS_ASKED: claude-issue on another machine has already asked
     # whether to start on an issue someone else has claimed, and been told to.
     elisp="(let ((default-directory $(el_str "$root/"))
                  (ai-gh-place-on-freest nil)
+                 (ai-gh--elsewhere-checked t)
                  (ai-issue--claims-asked $( [ -n "${AI_AUTO_CLAIMS_ASKED-}" ] && echo t || echo nil )))
               (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) nil))
                         ((symbol-function 'y-or-n-p) (lambda (&rest _) nil)))

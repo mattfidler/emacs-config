@@ -145,7 +145,7 @@ and `ai-idle`, look after the agents once they are running.
 | `ai-wt` | `~/.local/bin/{claude,antigravity,copilot,opencode,kilo,codex}-wt` | starts an agent on a fresh git worktree of the current repository |
 | `ai-pr` | `~/.local/bin/{claude,antigravity,copilot,opencode,kilo,codex}-pr` | checks a pull request out into a worktree of its own and starts an agent in it |
 | `ai-issue` | `~/.local/bin/{claude,antigravity,copilot,opencode,kilo,codex}-issue` | cuts a worktree for an issue, starts an agent in it and asks it to fix the issue through to a pull request |
-| `ai-ask` | `~/.local/bin/ai-ask` | sourced by `ai-pr` and `ai-issue`: the session name, the not-yet-started list, and typing the request in once the agent is waiting |
+| `ai-ask` | `~/.local/bin/ai-ask` | sourced by `ai-pr` and `ai-issue`: the session name, the not-yet-started list, what the other machines already have, and typing the request in once the agent is waiting |
 | `ai-auto` | `~/.local/bin/ai-auto` | keeps up to two claude agents fixing reviewed pull requests, three reviewing pull requests and three fixing issues in each of nlmixr2est, rxode2 and rxode2lincmt, starting new ones in Emacs as others finish, ending finished ones and pausing idle ones when memory is short |
 | `claude-review` | `~/.local/bin/claude-review` | starts claude reviewing the unclaimed pull requests of rxode2 and nlmixr2est, each on the machine with the most free |
 | `claude-resume` | `~/.local/bin/claude-resume` | picks back up the issues whose agent was ended before it opened a pull request, on the machine their work is on |
@@ -257,6 +257,18 @@ the most free.  On the other machine its own `ai-auto --start-here` makes the
 worktree and opens Claude in its Emacs, in the background, and the session is
 then shown here over ssh.  Only Claude is started this way, and only for
 repositories in `~/src`; `ai-gh-place-on-freest` nil keeps every start here.
+
+Before starting an agent on a pull request or issue that has no agent at work
+on it on this machine, every one of them (`claude-pr`, `claude-issue` and the
+other agents' commands, in Emacs and on the shell) asks the other machines
+whether they have it already: an agent's tmux session named for it
+(`<repo>-…-pr<N>--…`, `<repo>-issue<N>--…`) or its worktree in `~/src`
+(ai-ask's `ai_ask_elsewhere`).  An agent at work on it there is offered to be
+shown here instead, and a second one is started only when you say so; on the
+shell, where it is and how to attach to it are printed, and it is started here
+only if you answer yes.  The lists to pick from leave out what another machine
+has a worktree of or an agent on, as they do for this one.  `ai-auto`, which
+sees every machine's worktrees and agents itself, does not ask again.
 
 | key | |
 | --- | --- |

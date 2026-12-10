@@ -2829,6 +2829,9 @@ share the prefix is never mistaken for it."
 (defun ai-gh--unstarted (items kind)
   "ITEMS, less the ones that already have a KIND worktree of their own.
 
+On this machine or another of `ai-tmux-hosts', or an agent at work on
+them on another: see `ai-gh--elsewhere'.
+
 What is offered is what there is still work to start on: an agent is
 already living in the others, and `ai-tmux-list' or a dwim is the way
 back to it.  Typing the number in anyway still re-enters that worktree,
@@ -2836,10 +2839,25 @@ since `ai-gh--read' takes what it is given."
   ;; One git for the root and one for its worktrees, rather than one per
   ;; candidate.
   (let* ((root (ai-pr--root))
-         (worktrees (ai-gh--worktrees root)))
+         (worktrees (ai-gh--worktrees root))
+         (elsewhere (mapcar #'cadr (ignore-errors (ai-gh--elsewhere kind)))))
     (seq-remove (lambda (item)
-                  (ai-gh--existing kind (car item) root worktrees))
+                  (or (member (car item) elsewhere)
+                      (ai-gh--existing kind (car item) root worktrees)))
                 items)))
+
+(defun ai-gh--elsewhere (kind &optional number)
+  "This repository's KIND work on the other machines of `ai-tmux-hosts'.
+
+Of NUMBER only, when that is given.  A list of (MACHINE N TYPE WHAT), as
+ai-ask's ai_ask_elsewhere finds them: TYPE \"session\" for an agent's
+tmux session named for it, WHAT being AGENT/SESSION, or \"worktree\" for
+its worktree in ~/src, WHAT being the directory.  MACHINE is its name, as
+`ai-tmux--host-name' gives it."
+  (mapcar (lambda (line) (split-string line "\t"))
+          (apply #'ai-ask--call "ai_ask_elsewhere"
+                 (file-name-nondirectory (directory-file-name (ai-pr--root)))
+                 kind (and number (list (format "%s" number))))))
 
 (defun ai-gh--number (what thing)
   "The number in THING, a number, a #number or the URL of one.
@@ -3105,11 +3123,14 @@ It is asked for TEXT, or `ai-pr-prompt' when that is nil, once it is
 waiting for input.  See `ai-gh--start'."
   (let* ((number (ai-gh--number "a pull request" pr))
          (host (ai-gh--place agent "pr" number)))
-    (if host
-        (ai-gh--start-remote host "pr" number text)
+    (cond
+     ((eq host t))
+     (host
+      (ai-gh--start-remote host "pr" number text))
+     (t
       (ai-gh--start agent start (ai-pr--worktree number)
                     (ai-gh--text text (apply-partially #'ai-pr--prompt agent)
-                                 number)))))
+                                 number))))))
 
 (defun ai-issue--open ()
   "The repository's open issues, as (NUMBER AUTHOR TITLE), newest first."
@@ -3352,23 +3373,65 @@ placed itself."
   :type 'boolean
   :group 'tools)
 
-(defun ai-gh--remote-worktree-host (repo kind number)
-  "The other machine of `ai-tmux-hosts' that has the KIND NUMBER worktree of REPO.
+(defun ai-gh--remote-host (machine)
+  "The host of `ai-tmux-hosts' that `ai-tmux--host-name' calls MACHINE."
+  (seq-find (lambda (host) (equal (ai-tmux--host-name host) machine))
+            (ai-tmux--remote-hosts)))
 
-Named as `ai-gh--existing' names them -- ~/src/<repo>-<KIND><N> or
-~/src/<repo>-<anything>-<KIND><N> -- and nil when none has."
-  (let ((names (mapconcat #'shell-quote-argument
-                          (list (format "%s-%s%s" repo kind number)) " "))
-        (pattern (concat (shell-quote-argument (concat repo "-"))
-                         "*" (shell-quote-argument (format "-%s%s" kind number)))))
-    (seq-find
-     (lambda (host)
-       (with-temp-buffer
-         (and (eq 0 (ai-tmux--ssh host (list t nil)
-                                  (concat "cd ~/src && ls -d -- " names " "
-                                          pattern " 2>/dev/null; true")))
-              (> (buffer-size) 0))))
-     (ai-tmux--remote-hosts))))
+(defvar ai-gh--elsewhere-checked nil
+  "Non-nil when the other machines have been asked already.
+ai-auto binds it to t: it has seen every machine's worktrees and agents
+before choosing this one, and no one is there to answer a question.")
+
+(defun ai-gh--elsewhere-check (agent kind number)
+  "What to do about KIND NUMBER being on another machine already, if it is.
+
+Asked before AGENT is started on it, unless an agent is already at work
+on it here, which is re-entered.  Another machine's agent at work on it
+is offered to show here instead, and starting a second one alongside
+is done only when asked for; when it has only the worktree, and this
+machine has none, starting here is asked.  Returns nil to go on as
+before, the host of a machine with the worktree to start it there,
+`here' when told to start it on this machine all the same, or t when it
+is dealt with: the other's agent is shown.  Quits when told to leave
+it.  The other machines not answering, or ai-ask failing, is taken as
+their having nothing."
+  (let* ((root (ai-pr--root))
+         (here (ai-gh--existing kind number root))
+         (what (if (equal kind "pr") "Pull request" "Issue")))
+    (unless (or ai-gh--elsewhere-checked
+                (not (ai-tmux--remote-hosts))
+                (and here (ai-tmux--session-for-directory agent here)))
+      (let* ((found (ignore-errors (ai-gh--elsewhere kind number)))
+             (session (seq-find (lambda (f) (equal (nth 2 f) "session")) found))
+             (worktree (seq-find (lambda (f) (equal (nth 2 f) "worktree")) found)))
+        (cond
+         (session
+          (pcase-let* ((`(,machine ,_ ,_ ,where) session)
+                       (`(,other ,name) (split-string where "/"))
+                       (host (ai-gh--remote-host machine)))
+            (cond
+             ((and host
+                   (yes-or-no-p
+                    (format "%s #%s already has a %s agent on %s (%s).  Show that one instead? "
+                            what number other machine name)))
+              (ai-tmux--attach-remote (list other name nil nil host))
+              t)
+             ((yes-or-no-p (format "Start a second agent on #%s here anyway? " number))
+              'here)
+             (t (user-error "Leaving #%s to the agent on %s" number machine)))))
+         ((and worktree (not here))
+          (let ((host (ai-gh--remote-host (car worktree))))
+            (cond
+             ((and host ai-gh-place-on-freest (equal agent "claude")
+                   (equal (file-name-directory (directory-file-name root))
+                          (file-name-as-directory (expand-file-name "~/src"))))
+              host)
+             ((yes-or-no-p
+               (format "%s #%s has a worktree on %s (%s), with no agent in it.  Start here anyway? "
+                       what number (car worktree) (nth 3 worktree)))
+              'here)
+             (t (user-error "Leaving #%s on %s" number (car worktree)))))))))))
 
 (defun ai-gh--branch-checked-out-p (number root)
   "Whether pull request NUMBER's branch is checked out in a worktree of ROOT.
@@ -3395,26 +3458,30 @@ be set to work on it from another machine."
               (ai-tmux--remote-hosts))))))
 
 (defun ai-gh--place (agent kind number)
-  "The other machine to start AGENT on KIND NUMBER on, or nil for this one.
+  "Where to start AGENT on KIND NUMBER: another machine, nil for this one.
 
-See `ai-gh-place-on-freest'.  A pull request whose branch is already
+Or t when there is nothing to start: the agent another machine already
+has at work on it is shown instead; see `ai-gh--elsewhere-check', which
+also sends it back to a machine that has its worktree.  Otherwise see
+`ai-gh-place-on-freest'.  A pull request whose branch is already
 checked out somewhere stays here, as does anything when the machines
 cannot be asked which has the most free."
-  (let* ((root (directory-file-name (ai-pr--root)))
-         (repo (file-name-nondirectory root)))
-    (and ai-gh-place-on-freest
-         (equal agent "claude")
-         (ai-tmux--remote-hosts)
-         (equal (file-name-directory root)
-                (file-name-as-directory (expand-file-name "~/src")))
-         (not (ai-gh--existing kind number root))
-         (not (and (equal kind "pr") (ai-gh--branch-checked-out-p number root)))
-         (let ((host (or (ai-gh--remote-worktree-host repo kind number)
-                         (car (split-string
-                               (or (car (ignore-errors
-                                          (ai-ask--call "ai_ask_freest")))
-                                   ""))))))
-           (and host (not (ai-tmux--local-host-p host)) host)))))
+  (let ((root (directory-file-name (ai-pr--root)))
+        (elsewhere (ai-gh--elsewhere-check agent kind number)))
+    (if elsewhere
+        (and (not (eq elsewhere 'here)) elsewhere)
+      (and ai-gh-place-on-freest
+           (equal agent "claude")
+           (ai-tmux--remote-hosts)
+           (equal (file-name-directory root)
+                  (file-name-as-directory (expand-file-name "~/src")))
+           (not (ai-gh--existing kind number root))
+           (not (and (equal kind "pr") (ai-gh--branch-checked-out-p number root)))
+           (let ((host (car (split-string
+                             (or (car (ignore-errors
+                                        (ai-ask--call "ai_ask_freest")))
+                                 "")))))
+             (and host (not (ai-tmux--local-host-p host)) host))))))
 
 (defun ai-gh--start-remote (host kind number text)
   "Start claude on KIND NUMBER of this repository on the other machine HOST.
@@ -3504,12 +3571,15 @@ See `ai-gh--start'."
                                  number (mapconcat #'cdr claims "; ")))))
           (user-error "Leaving #%s to them" number))))
     (let ((host (ai-gh--place agent "issue" number)))
-      (if host
-          (ai-gh--start-remote host "issue" number text)
+      (cond
+       ((eq host t))
+       (host
+        (ai-gh--start-remote host "issue" number text))
+       (t
         (ai-gh--start agent start (ai-issue--worktree number)
                       (ai-gh--text text (apply-partially #'ai-issue--prompt agent)
                                    number)
-                      (apply-partially #'ai-issue--claim number))))))
+                      (apply-partially #'ai-issue--claim number)))))))
 
 ;;;; Claude
 

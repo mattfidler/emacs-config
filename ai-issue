@@ -30,8 +30,13 @@
 # then carry on with the fix.  Agent args
 # only reach an agent that is starting, so they are ignored then.
 #
-# With no argument it lists the open issues that have no worktree yet, and that
-# no one else is at work on -- the ones there is still work to start on -- and
+# Before starting on one that has no agent at work on it here, the other
+# machines of AI_HOSTS are asked whether they have it: an agent's tmux session
+# named for it, or its worktree.  If one has, that is said, and it is started
+# here only if you say so.
+#
+# With no argument it lists the open issues that have no worktree yet, on any
+# machine, and that no one else is at work on -- the ones there is still work to start on -- and
 # asks which.  Someone else is on an issue when a remote has a branch issue-<N>
 # or issue-<N>-part<K>, an open pull request links to it, someone else is
 # assigned, or someone else has said so on it; asking for one of those anyway
@@ -137,6 +142,13 @@ if [ ! -e "$worktree" ]; then
             *) die "leaving #$issue to them" ;;
         esac
     fi
+fi
+
+# Another machine of AI_HOSTS may already have it: an agent at work on it
+# there, or its worktree, with the work so far.  Not asked when an agent is at
+# work on it here already, since that one is re-entered.
+if ! { [ -d "$worktree" ] && ai_ask_agent_running "$worktree"; }; then
+    ai_ask_elsewhere_ok "$root" issue "$issue" || die "leaving #$issue to it"
 fi
 
 if [ -e "$worktree" ]; then

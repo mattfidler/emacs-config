@@ -250,12 +250,16 @@ ai_ask_existing() {
 }
 
 # Read TSV lines of "number<TAB>anything" on stdin and print back only those
-# whose worktree is not there yet: what there is still work to start on.  ROOT
+# whose worktree is not there yet, on this machine or another of AI_HOSTS: what
+# there is still work to start on.  ROOT
 # is the main worktree, KIND is pr or issue.
 ai_ask_unstarted() {
-    local root=$1 kind=$2 line worktrees
+    local root=$1 kind=$2 line worktrees elsewhere
     worktrees=$(git -C "$root" worktree list --porcelain)
+    # Nor those another machine already has a worktree or an agent for.
+    elsewhere=$(ai_ask_elsewhere "$(basename -- "$root")" "$kind" | cut -f2 | sort -u)
     while IFS= read -r line; do
+        grep -qxF -- "${line%%$'\t'*}" <<<"$elsewhere" && continue
         ai_ask_existing "$root" "$kind" "${line%%$'\t'*}" "$worktrees" \
             >/dev/null || printf '%s\n' "$line"
     done
@@ -398,7 +402,7 @@ ai_ask_agent_running() {
 # The open pull requests of the repository whose main worktree is ROOT that
 # there is no review to start on, one number a line: the ones the gh user has
 # submitted a review of since their last commit, and the ones an agent is at
-# work on in a worktree of their own.  A comment is not a review -- it may be
+# work on in a worktree of their own, on this machine or another of AI_HOSTS.  A comment is not a review -- it may be
 # asking the author for something -- and a review older than the last commit
 # is of code since changed.  Nor is a worktree with no agent in it reason
 # enough: one was left behind.
@@ -419,6 +423,7 @@ ai_ask_pr_done() {
             ai_ask_agent_running "$dir" && printf '%s\n' "$number"
     done < <(cd "$root" && gh pr list --state open --limit 200 \
                  --json number --jq '.[].number' 2>/dev/null)
+    ai_ask_elsewhere "$(basename -- "$root")" pr | awk -F'\t' '$3 == "session" { print $2 }'
     return 0
 }
 
@@ -539,4 +544,70 @@ ai_ask_freest() {
         fi
     done < <(ai_ask_hosts)
     [ -n "$best" ] && printf '%s %s\n' "$best" "$best_used"
+}
+
+# What of REPO's KIND (pr or issue) work is on this machine, or only NUMBER's:
+# one line for each agent's tmux session named for it -- ai-tmux names a
+# session for its directory, <repo>-<anything>-<kind><N>--<hash> -- and for
+# each worktree of it in ~/src, <repo>-<kind><N> or <repo>-<anything>-<kind><N>,
+# and their -part<K>s.  Lines of "N<TAB>session<TAB>AGENT/SESSION" and
+# "N<TAB>worktree<TAB>DIR".
+ai_ask_work_here() {
+    local repo=$1 kind=$2 number=${3-} re agent name dir
+    re="^${repo//./[-.]}-(.*-)?$kind([0-9]+)(-.*)?\$"
+    for agent in claude antigravity copilot opencode kilo codex; do
+        while IFS= read -r name; do
+            [[ $name =~ $re ]] || continue
+            [ -z "$number" ] || [ "${BASH_REMATCH[2]}" = "$number" ] || continue
+            printf '%s\tsession\t%s/%s\n' "${BASH_REMATCH[2]}" "$agent" "$name"
+        done < <(tmux -L "$agent" ls -F '#{session_name}' 2>/dev/null)
+    done
+    for dir in "$HOME/src/$repo-"*"$kind"${number:-[0-9]}*; do
+        [ -d "$dir" ] || continue
+        name=${dir##*/}
+        [[ $name =~ $re ]] || continue
+        [ -z "$number" ] || [ "${BASH_REMATCH[2]}" = "$number" ] || continue
+        printf '%s\tworktree\t%s\n' "${BASH_REMATCH[2]}" "$dir"
+    done
+}
+
+# The same, from every other machine of AI_HOSTS, each line led by the name of
+# the machine: "MACHINE<TAB>N<TAB>session|worktree<TAB>WHAT".  So that work
+# begun on one machine is not begun a second time on another: before starting
+# on a pull request or issue here, ask whether one of them already has it.  A
+# machine that cannot be reached is said to stderr, and passed over.
+ai_ask_elsewhere() {
+    local repo=$1 kind=$2 number=${3-} host name out
+    while IFS= read -r host; do
+        ai_ask_host_here "$host" && continue
+        name=$(ai_ask_host_name "$host")
+        if out=$(ai_ask_on "$host" 15 "$(declare -f ai_ask_work_here)
+                     ai_ask_work_here $(printf '%q %q %q' "$repo" "$kind" "$number")"); then
+            [ -z "$out" ] || printf '%s\n' "$out" | sed "s/^/$name\t/"
+        else
+            printf 'ai-ask: %s did not answer; its work on %s is not known\n' \
+                   "$name" "$repo" >&2
+        fi
+    done < <(ai_ask_hosts)
+    return 0
+}
+
+# Say what ai_ask_elsewhere found of KIND NUMBER of the repository whose main
+# worktree is ROOT, and ask whether to start here anyway: nothing is asked when
+# nothing was found, and the answer is no when there is no one to ask.  Its
+# status is whether to go ahead.
+ai_ask_elsewhere_ok() {
+    local root=$1 kind=$2 number=$3 found answer what
+    found=$(ai_ask_elsewhere "$(basename -- "$root")" "$kind" "$number")
+    [ -n "$found" ] || return 0
+    [ "$kind" = pr ] && what="Pull request #$number" || what="Issue #$number"
+    printf '%s is already on another machine:\n' "$what" >&2
+    printf '%s\n' "$found" | awk -F'\t' '
+        $3 == "session" { split($4, a, "/")
+                          printf "  %s: %s agent in tmux session %s (ssh there, then tmux -L %s attach -t =%s; or ai-idle --join)\n",
+                                 $1, a[1], a[2], a[1], a[2] }
+        $3 == "worktree" { printf "  %s: worktree %s\n", $1, $4 }' >&2
+    { [ -t 0 ] || exec </dev/tty; } 2>/dev/null || return 1
+    read -r -p "Start on it here anyway? [y/N] " answer || answer=
+    case $answer in [yY]*) return 0 ;; *) return 1 ;; esac
 }
