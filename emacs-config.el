@@ -2539,17 +2539,15 @@ list from tmux."
 `ai-tmux-list' is the same set of sessions as a buffer to look through;
 this is the one-line version for when the name is already known.
 Candidates are named agent/session, since two agents working in the same
-directory derive the same session name; one on another machine of
-`ai-tmux-hosts' is host:agent/session."
+directory derive the same session name, and each is prefixed with the
+machine of `ai-tmux-hosts' it runs on, this one included: host:agent/session."
   (interactive
    (list
     (let* ((sessions (or (ai-tmux--all-sessions)
                          (user-error "No background agent sessions")))
            (candidates (mapcar (lambda (session)
-                                 (cons (format "%s%s/%s"
-                                               (if (nth 4 session)
-                                                   (concat (ai-tmux--host-name (nth 4 session)) ":")
-                                                 "")
+                                 (cons (format "%s:%s/%s"
+                                               (ai-tmux--host-name (nth 4 session))
                                                (nth 0 session) (nth 1 session))
                                        session))
                                sessions))

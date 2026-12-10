@@ -19,18 +19,27 @@
 # each run ends those sessions first (--keep-dead to leave them), saying so on
 # stderr.  A busy one is never touched.
 #
+# The other machines of AI_HOSTS (see ai-ask) are asked too, over ssh, so the
+# list has a HOST column and --join goes to the agent idle longest on any of
+# them, attaching over ssh when it is on another; --here asks only this one.
+# A machine that does not answer is left out, with a warning.  --sessions and
+# --tsv, for scripts, give only this machine's: --tsv is what the others are
+# asked, and what Emacs asks each machine for.
+#
 # ai-auto uses the same measure, and the same default, to decide that an agent
 # no longer holds one of its slots.
 #
-# Usage: ai-idle [-m MIN] [-a] [-s | -t | -j]
+# Usage: ai-idle [-m MIN] [-a] [-H] [-s | -t | -j]
 #   -m, --min MIN   idle means still for MIN minutes or more (default 30,
 #                   or AI_AUTO_IDLE)
 #   -a, --all       list every agent, busy ones too, with how long each has
 #                   been still
 #   -s, --sessions  print only the session names, one a line (for scripts)
 #   -t, --tsv       print minutes idle, agent, session and directory,
-#                   tab separated, one a line (for scripts, and Emacs)
+#                   tab separated, one a line, of this machine only (for
+#                   scripts, and Emacs)
 #   -j, --join      attach this terminal to the agent idle longest
+#   -H, --here      ask only this machine, not the others of AI_HOSTS
 #       --keep-dead do not end idle sessions whose worktree has been removed
 #   -h, --help
 #
@@ -38,10 +47,11 @@
 #   AI_AUTO_IDLE    default for --min
 #   AI_IDLE_OTHER   extended regexp for the sessions on the default tmux server
 #                   to take for agents (default ^(ferx|nlme)-; empty for none)
+#   AI_HOSTS, AI_HOST_NAMES  the machines, and what to call them; see ai-ask
 
 set -uo pipefail
 
-min=${AI_AUTO_IDLE:-30} all=0 names=0 tsv=0 join=0 keep_dead=0
+min=${AI_AUTO_IDLE:-30} all=0 names=0 tsv=0 join=0 keep_dead=0 here=0
 while [ $# -gt 0 ]; do
     case $1 in
         -m|--min)      min=${2:?}; shift ;;
@@ -49,6 +59,7 @@ while [ $# -gt 0 ]; do
         -s|--sessions) names=1 ;;
         -t|--tsv)      tsv=1 ;;
         -j|--join)     join=1 ;;
+        -H|--here)     here=1 ;;
         --keep-dead)   keep_dead=1 ;;
         -h|--help)     sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
         *)             printf 'ai-idle: unknown option %s (see --help)\n' "$1" >&2
@@ -57,6 +68,20 @@ while [ $# -gt 0 ]; do
     shift
 done
 case $min in ''|*[!0-9]*) printf 'ai-idle: --min takes whole minutes\n' >&2; exit 2 ;; esac
+
+[ "$names" = 0 ] && [ "$tsv" = 0 ] || here=1
+
+# The machines, what to call them, and running things on them, from ai-ask
+# beside this script; without it there is only this machine.
+ask=$(command -v ai-ask) || ask=$(dirname -- "$(readlink -f -- "$0")")/ai-ask
+if [ -r "$ask" ]; then
+    # shellcheck source=ai-ask
+    . "$ask"
+else
+    here=1
+    ai_ask_host_name() { printf '%s' "$1"; }
+    ai_ask_hosts() { :; }
+fi
 
 now=$(date +%s)
 other=${AI_IDLE_OTHER-'^(ferx|nlme)-'}
@@ -114,20 +139,61 @@ if [ "$tsv" = 1 ]; then
     exit 0
 fi
 
+# From here on each row starts with the machine it is on, - for this one:
+# first, so an empty directory at the end cannot shift it.
+[ -z "$rows" ] || rows=$(sed 's/^/-\t/' <<<"$rows")
+
+# The other machines' rows, asked for with --tsv, and their host added.
+if [ "$here" = 0 ]; then
+    args="--tsv --min $min"
+    [ "$all" = 0 ] || args+=" --all"
+    [ "$keep_dead" = 0 ] || args+=" --keep-dead"
+    while IFS= read -r host; do
+        ai_ask_host_here "$host" && continue
+        name=$(ai_ask_host_name "$host")
+        if more=$(ai_ask_on "$host" 20 "ai-idle $args" \
+                      2> >(sed -n "s/^ai-idle: /ai-idle: on $name: /p" >&2)); then
+            [ -z "$more" ] ||
+                rows+=${rows:+$'\n'}$(sed "s/^/$host\t/" <<<"$more")
+        else
+            printf 'ai-idle: %s did not answer; its agents are not listed\n' \
+                   "$name" >&2
+        fi
+    done < <(ai_ask_hosts)
+    [ -z "$rows" ] || rows=$(sort -t$'\t' -k2,2nr <<<"$rows")
+fi
+
+# What to call the machine of a row: this one's name too, once there are others.
+where() {
+    if [ "$1" != - ]; then ai_ask_host_name "$1"
+    else ai_ask_host_name "$(this_host)"
+    fi
+}
+this_host() {
+    local host
+    while IFS= read -r host; do
+        ai_ask_host_here "$host" && { printf '%s' "$host"; return; }
+    done < <(ai_ask_hosts)
+    hostname -s
+}
+
 if [ "$join" = 1 ]; then
     if [ -z "$rows" ]; then
         printf 'ai-idle: no agent has been still for %sm or more\n' "$min" >&2
         exit 1
     fi
-    IFS=$'\t' read -r idle agent session dir <<<"${rows%%$'\n'*}"
-    printf 'ai-idle: joining %s %s, still for %sm, in %s\n' \
-           "$agent" "$session" "$idle" "${dir/#$HOME/\~}" >&2
+    IFS=$'\t' read -r host idle agent session dir <<<"${rows%%$'\n'*}"
+    printf 'ai-idle: joining %s %s on %s, still for %sm, in %s\n' \
+           "$agent" "$session" "$(where "$host")" "$idle" "${dir/#$HOME/\~}" >&2
     # Its own tmux server, so leave whatever tmux this is run from out of it.
+    [ "$host" = - ] ||
+        exec ssh -t -o BatchMode=yes -o ConnectTimeout=5 "$host" \
+             "exec env -u TMUX tmux -L $(printf %q "$agent") attach-session -t $(printf %q "=$session")"
     exec env -u TMUX tmux -L "$agent" attach-session -t "=$session"
 fi
 
 if [ "$names" = 1 ]; then
-    [ -z "$rows" ] || cut -f3 <<<"$rows"
+    [ -z "$rows" ] || cut -f4 <<<"$rows"
     exit 0
 fi
 
@@ -149,9 +215,13 @@ human() {
     fi
 }
 
-printf '%-8s %-6s %-12s %s\n' IDLE STATE AGENT DIRECTORY
-while IFS=$'\t' read -r idle agent session dir; do
+here_name=$(where -)
+printf '%-8s %-6s %-8s %-12s %s\n' IDLE STATE HOST AGENT DIRECTORY
+while IFS=$'\t' read -r host idle agent session dir; do
     state=idle
     [ "$idle" -ge "$min" ] || state=busy
-    printf '%-8s %-6s %-12s %s\n' "$(human "$idle")" "$state" "$agent" "${dir/#$HOME/\~}"
+    name=$here_name
+    [ "$host" = - ] || name=$(ai_ask_host_name "$host")
+    printf '%-8s %-6s %-8s %-12s %s\n' "$(human "$idle")" "$state" "$name" \
+           "$agent" "${dir/#$HOME/\~}"
 done <<<"$rows"

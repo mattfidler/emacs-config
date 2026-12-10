@@ -23,6 +23,8 @@
 #   AI_SEND_TIMEOUT seconds to wait for that before giving up (120)
 #   AI_HOSTS        the machines the agents are shared between, as ssh reaches
 #                   them (default "192.168.1.193 192.168.1.7": sys76 and dev1)
+#   AI_HOST_NAMES   what to call them, "host=name ..." (default
+#                   "192.168.1.193=sys76 192.168.1.7=dev1")
 
 # The session name ai-tmux derives for a directory, which the caller gives it
 # back as <AGENT>_TMUX_SESSION so that the watcher knows which pane to type
@@ -462,6 +464,16 @@ ai_ask_when_ready() {
 # The machines, one a line.
 ai_ask_hosts() {
     printf '%s\n' ${AI_HOSTS:-192.168.1.193 192.168.1.7}
+}
+
+# What to call HOST in what is said: its name in AI_HOST_NAMES, or the host
+# itself.
+ai_ask_host_name() {
+    local pair
+    for pair in ${AI_HOST_NAMES:-192.168.1.193=sys76 192.168.1.7=dev1}; do
+        [ "${pair%%=*}" = "$1" ] && { printf '%s' "${pair#*=}"; return; }
+    done
+    printf '%s' "$1"
 }
 
 # Whether HOST is the machine this runs on.

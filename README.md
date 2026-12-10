@@ -259,8 +259,9 @@ repositories in `~/src`; `ai-gh-place-on-freest` nil keeps every start here.
 | `q` | bury it |
 
 `C-c a j` (`ai-tmux-switch`) is the same set of sessions from the minibuffer for
-when the name is already known; candidates there are named `agent/session`, since
-two agents working in the same directory derive the same session name.
+when the name is already known; candidates there are named
+`machine:agent/session` (`sys76:claude/...`), since two agents working in the
+same directory derive the same session name, and the machine says where it runs.
 
 ### Commands
 
@@ -601,7 +602,9 @@ minutes (`-m`), longest first, with the worktree it is in; `-a` lists the busy
 ones too, and `-s` prints only the session names, for scripts.  Agents started some
 other way, on the ordinary tmux server, are included too, as `default`, when
 their names match `AI_IDLE_OTHER` (an extended regexp, `^(ferx|nlme)-` by
-default, the same as `ai-tmux-other-session-regexp` in Emacs).  `ai-idle -j`
+default, the same as `ai-tmux-other-session-regexp` in Emacs).  The other
+machines of `AI_HOSTS` are asked too, over ssh, with a HOST column (`-H` asks
+only this one; `-s` and `-t`, for scripts, are only ever this one's).  `ai-idle -j`
 attaches the terminal to the one idle longest; in Emacs `C-c a J`
 (`ai-idle-join`) shows it there, and `C-c a I` (`M-x ai-idle`) lists them all,
 longest idle first, to join one with `RET` (the keys are `ai-tmux-list`'s).

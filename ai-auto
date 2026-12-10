@@ -302,15 +302,8 @@ idle_for() {
 # is, or else on the machine with the most free -- running the start there,
 # with --start-here, so the worktree and the agent end up together.
 
-# What to call HOST in what is said: its name in AI_HOST_NAMES, as
-# "host=name ..." (default sys76 and dev1), or the host itself.
-host_name() {
-    local pair
-    for pair in ${AI_HOST_NAMES:-192.168.1.193=sys76 192.168.1.7=dev1}; do
-        [ "${pair%%=*}" = "$1" ] && { printf '%s' "${pair#*=}"; return; }
-    done
-    printf '%s' "$1"
-}
+# What to call HOST in what is said; see ai_ask_host_name.
+host_name() { ai_ask_host_name "$1"; }
 
 # This machine, as AI_HOSTS names it.
 this_host() {
