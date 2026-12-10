@@ -3018,10 +3018,13 @@ ai_ask_pr_done.  Returns a list (PR TEXT) for an interactive spec; see
 
 It is asked for TEXT, or `ai-pr-prompt' when that is nil, once it is
 waiting for input.  See `ai-gh--start'."
-  (let ((number (ai-gh--number "a pull request" pr)))
-    (ai-gh--start agent start (ai-pr--worktree number)
-                  (ai-gh--text text (apply-partially #'ai-pr--prompt agent)
-                               number))))
+  (let* ((number (ai-gh--number "a pull request" pr))
+         (host (ai-gh--place agent "pr" number)))
+    (if host
+        (ai-gh--start-remote host "pr" number text)
+      (ai-gh--start agent start (ai-pr--worktree number)
+                    (ai-gh--text text (apply-partially #'ai-pr--prompt agent)
+                                 number)))))
 
 (defun ai-issue--open ()
   "The repository's open issues, as (NUMBER AUTHOR TITLE), newest first."
@@ -3239,6 +3242,103 @@ AGAIN returns, if anything -- rather than TEXT."
       (ai-send--when-ready buffer text)))
     (pop-to-buffer buffer)))
 
+;; A new worktree's agent goes on whichever machine of `ai-tmux-hosts' has the
+;; most free -- ai-ask's ai_ask_freest decides, as for ai-auto -- and one whose
+;; worktree is on another machine already goes back there.  The start is run on
+;; that machine by its own ai-auto (--start-here), which makes the worktree
+;; and opens the agent in that machine's Emacs; this one then shows it over
+;; ssh.  Only claude is started this way, since that is what --start-here
+;; starts, and only for repositories in ~/src, where ai-auto looks for them.
+
+(defcustom ai-gh-place-on-freest t
+  "Whether `claude-issue' and `claude-pr' start a new worktree on the freest machine.
+
+Non-nil lets a pull request or issue that has no worktree here go to
+whichever machine of `ai-tmux-hosts' has the most free, and one whose
+worktree is on another machine go back there; nil keeps every start on
+this machine.  ai-auto binds it to nil for the starts it has already
+placed itself."
+  :type 'boolean
+  :group 'tools)
+
+(defun ai-gh--remote-worktree-host (repo kind number)
+  "The other machine of `ai-tmux-hosts' that has the KIND NUMBER worktree of REPO.
+
+Named as `ai-gh--existing' names them -- ~/src/<repo>-<KIND><N> or
+~/src/<repo>-<anything>-<KIND><N> -- and nil when none has."
+  (let ((names (mapconcat #'shell-quote-argument
+                          (list (format "%s-%s%s" repo kind number)) " "))
+        (pattern (concat (shell-quote-argument (concat repo "-"))
+                         "*" (shell-quote-argument (format "-%s%s" kind number)))))
+    (seq-find
+     (lambda (host)
+       (with-temp-buffer
+         (and (eq 0 (ai-tmux--ssh host (list t nil)
+                                  (concat "cd ~/src && ls -d -- " names " "
+                                          pattern " 2>/dev/null; true")))
+              (> (buffer-size) 0))))
+     (ai-tmux--remote-hosts))))
+
+(defun ai-gh--place (agent kind number)
+  "The other machine to start AGENT on KIND NUMBER on, or nil for this one.
+
+See `ai-gh-place-on-freest'."
+  (let* ((root (directory-file-name (ai-pr--root)))
+         (repo (file-name-nondirectory root)))
+    (and ai-gh-place-on-freest
+         (equal agent "claude")
+         (ai-tmux--remote-hosts)
+         (equal (file-name-directory root)
+                (file-name-as-directory (expand-file-name "~/src")))
+         (not (ai-gh--existing kind number root))
+         (let ((host (or (ai-gh--remote-worktree-host repo kind number)
+                         (car (split-string
+                               (or (car (ai-ask--call "ai_ask_freest")) ""))))))
+           (and host (not (ai-tmux--local-host-p host)) host)))))
+
+(defun ai-gh--start-remote (host kind number text)
+  "Start claude on KIND NUMBER of this repository on the other machine HOST.
+
+Its ai-auto does it (--start-here), asking for TEXT when that is non-nil
+rather than the prompt it would make.  That runs in the background --
+the worktree and the checkout can take a while -- and the agent's
+session is shown here, over ssh, once it is up."
+  (let* ((repo (file-name-nondirectory (directory-file-name (ai-pr--root))))
+         (name (ai-tmux--host-name host))
+         (output (generate-new-buffer " *ai-auto --start-here*"))
+         (command
+          (concat "export PATH=$HOME/.local/bin:$PATH; "
+                  (if text (concat "AI_AUTO_TEXT=" (shell-quote-argument text) " ") "")
+                  "ai-auto --start-here "
+                  (mapconcat #'shell-quote-argument
+                             (list repo kind (format "%s" number) "") " "))))
+    (message "Starting Claude on %s #%s on %s..." repo number name)
+    (make-process
+     :name "ai-auto-start-here"
+     :buffer output
+     :command (append '("ssh") (ai-tmux--ssh-args host) (list command))
+     :sentinel
+     (lambda (process _event)
+       (when (memq (process-status process) '(exit signal))
+         (let* ((lines (with-current-buffer output
+                         (split-string (buffer-string) "\n" t)))
+                (last (string-trim (or (car (last lines)) ""))))
+           (kill-buffer output)
+           (if (not (eq 0 (process-exit-status process)))
+               (message "Could not start Claude on %s #%s on %s: %s"
+                        repo number name last)
+             (let ((session (seq-find (lambda (session)
+                                        (and (equal (nth 1 session) "claude")
+                                             (equal (directory-file-name
+                                                     (or (nth 3 session) ""))
+                                                    (directory-file-name last))))
+                                      (ai-tmux--host-sessions host))))
+               (if session
+                   (ai-tmux--attach-remote
+                    (append (cdr session) (list host)))
+                 (message "Claude started in %s on %s; see `ai-tmux-list'"
+                          last name))))))))))
+
 (defun ai-gh--text (text default number)
   "TEXT to ask about NUMBER, or DEFAULT of it when TEXT says nothing.
 An edit cleared to nothing means the default, not a bare return."
@@ -3263,10 +3363,13 @@ See `ai-gh--start'."
                          (format "#%s is already being worked on: %s.  Start on it anyway? "
                                  number (mapconcat #'cdr claims "; ")))))
           (user-error "Leaving #%s to them" number))))
-    (ai-gh--start agent start (ai-issue--worktree number)
-                  (ai-gh--text text (apply-partially #'ai-issue--prompt agent)
-                               number)
-                  (apply-partially #'ai-issue--claim number))))
+    (let ((host (ai-gh--place agent "issue" number)))
+      (if host
+          (ai-gh--start-remote host "issue" number text)
+        (ai-gh--start agent start (ai-issue--worktree number)
+                      (ai-gh--text text (apply-partially #'ai-issue--prompt agent)
+                                   number)
+                      (apply-partially #'ai-issue--claim number))))))
 
 ;;;; Claude
 

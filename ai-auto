@@ -62,13 +62,26 @@
 #
 # Starting alternates between the repositories so each gets a turn.
 #
-# Nothing is started while the computer is short of memory: once --mem per
-# cent of it is in use (70 by default), the idle agents are paused, the one
-# idle longest first, until there is room again -- ended as --stop ends them,
+# The agents are shared between the machines of AI_HOSTS (sys76 and dev1 by
+# default; see ai-ask), and one ai-auto, run on either, drives them all.  Each
+# pass asks every machine for its worktrees and the agents in them, over ssh,
+# and counts the agents at work on all of them together.  A new agent is
+# started where its worktree already is -- a pull request's review agent left
+# there, finished, for its fix -- or where it was paused, and otherwise on the
+# machine with the most free, memory or processor, whichever it is shorter of:
+# ai-auto runs the start there (--start-here), so the worktree is made and the
+# agent opened in that machine's Emacs.  Ending, pausing and --stop reach the
+# agent on whichever machine it is.  A machine that does not answer is left
+# out of the pass, with a warning; its ai-auto has to be as new as this one
+# (git pull there).
+#
+# Nothing is started on a machine short of memory: once --mem per cent of its
+# memory is in use (70 by default), its idle agents are paused, the one idle
+# longest first, until there is room again -- ended as --stop ends them,
 # and listed in AI_AUTO_PAUSED, but not resumed by ai-auto, since an agent that
 # went still is as like as not waiting on you: claude-issue or claude-pr picks
 # its conversation back up when you want it, and --status lists them.  Only
-# if there is still no room does a pass start nothing more.  --stop
+# if there is still no room on any machine does a pass start nothing more.  --stop
 # ends every agent ai-auto has started, to give the memory back; their
 # worktrees, branches and conversations are kept, and each is listed in
 # AI_AUTO_PAUSED.  Those are picked up again first, before any new work, once
@@ -83,7 +96,8 @@
 #                      (default 2; 0 for none)
 #       --total        the limits are across all repositories (default: per repository)
 #       --idle MIN     an agent still for MIN minutes is idle (default 30)
-#       --mem PCT      start nothing once PCT per cent of memory is in use
+#       --mem PCT      start nothing on a machine once PCT per cent of its
+#                      memory is in use
 #                      (default 70; 100 for no limit)
 #       --stop         end the agents ai-auto started, to resume later; start
 #                      nothing
@@ -112,8 +126,14 @@
 #                        changes (default "conflicts ci changes")
 #   AI_AUTO_FIXED        the fixes started, so none is started twice for the
 #                        same commit (default ~/.cache/ai-auto.fixed)
+#   AI_HOSTS             the machines the agents are shared between (see ai-ask)
+#   AI_HOST_NAMES        what to call them, "host=name ..."
+#                        (default "192.168.1.193=sys76 192.168.1.7=dev1")
+#   AI_AUTO_START_COST   how much less free a machine counts for each agent
+#                        started on it this pass (default 5)
 #
-# Needs: the Emacs daemon (emacsclient), gh, jq, tmux, and ai-ask on PATH.
+# Needs: the Emacs daemon (emacsclient), gh, jq, tmux, and ai-ask on PATH --
+# on every machine, with ssh between them that asks no password.
 
 set -uo pipefail
 
@@ -130,6 +150,8 @@ AGENT=claude
 
 idle_limit=${AI_AUTO_IDLE:-30} max_issues=3 max_prs=3 max_fixes=2 per_repo=1 oldest=0 loop=0 interval=15
 pop=0 dry=0 status=0 stop=0 mem_limit=${AI_AUTO_MEM:-70}
+here=           # an internal mode: what one ai-auto asks another machine's
+here_args=()
 
 die()  { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
 say()  { printf '%s\n' "$*"; }
@@ -151,6 +173,10 @@ while [ $# -gt 0 ]; do
         --pop)        pop=1 ;;
         -n|--dry-run) dry=1 ;;
         --status)     status=1 dry=1 ;;
+        # Internal: what an ai-auto on one machine asks of the others.
+        --worktrees)  here=worktrees here_args=("${2:?}"); shift ;;
+        --start-here) here=start here_args=("${2:?}" "${3:?}" "${4:?}" "${5-}")
+                      shift 3; [ $# -gt 1 ] && shift ;;
         -h|--help)    sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
         *)            die "unknown option $1 (see --help)" ;;
     esac
@@ -166,7 +192,7 @@ ask=$(command -v ai-ask) || die "ai-ask is not on PATH (run install-scripts in e
 . "$ask"
 mkdir -p -- "$(dirname -- "$LOG")"
 
-me=$(gh api user --jq .login 2>/dev/null) || die "gh is not logged in"
+[ -n "$here" ] || me=$(gh api user --jq .login 2>/dev/null) || die "gh is not logged in"
 
 # ------------------------------------------------------------------ GitHub
 
@@ -228,6 +254,10 @@ declare -A cand_issues cand_prs cand_fixes     # repo -> newline list of numbers
 declare -A fix_why fix_last                    # repo#n -> problems, last commit
 declare -A standing                            # repo -> where its PRs stand
 declare -A held                                # repo -> "kind n" paused while idle
+declare -A worktrees                           # repo -> its worktrees, see survey_hosts
+declare -A paused_host                         # repo#kind#n -> machine it was paused on
+declare -a down_hosts                          # machines that did not answer this pass
+declare -A started_on                          # host -> agents started there this pass
 
 # What is wrong with a pull request, as the words its fix agent is asked
 # about: PROBLEMS is a comma-separated list of conflicts, ci and changes.
@@ -262,22 +292,180 @@ idle_for() {
     printf '%d' $(( ($(date +%s) - act) / 60 ))
 }
 
-# Note the agent of KIND on REPO#N in DIR as finished, for WHY, to be ended --
-# once it is idle: one still busy is left to finish what it is saying.
-finished() {
-    local kind=$1 repo=$2 n=$3 d=$4 why=$5
-    [ "$(idle_for "$d")" -ge "$idle_limit" ] || return 0
-    finished_agents+=("$repo"$'\t'"$kind"$'\t'"$n"$'\t'"$d"$'\t'"$why")
+# ------------------------------------------------------------------ machines
+#
+# The agents are shared between the machines of AI_HOSTS (see ai-ask): each
+# has its own worktrees, tmux servers and Emacs, at the same paths.  One
+# ai-auto drives them all: it asks each for its worktrees, counts the agents
+# at work on every one, and starts each new agent where its worktree already
+# is, or else on the machine with the most free -- running the start there,
+# with --start-here, so the worktree and the agent end up together.
+
+# What to call HOST in what is said: its name in AI_HOST_NAMES, as
+# "host=name ..." (default sys76 and dev1), or the host itself.
+host_name() {
+    local pair
+    for pair in ${AI_HOST_NAMES:-192.168.1.193=sys76 192.168.1.7=dev1}; do
+        [ "${pair%%=*}" = "$1" ] && { printf '%s' "${pair#*=}"; return; }
+    done
+    printf '%s' "$1"
 }
 
-# Count the agent of KIND on REPO#N in DIR as at work, unless it is idle.
+# This machine, as AI_HOSTS names it.
+this_host() {
+    local host
+    while IFS= read -r host; do
+        ai_ask_host_here "$host" && { printf '%s' "$host"; return; }
+    done < <(ai_ask_hosts)
+    printf 'localhost'
+}
+
+# Every worktree of REPO on this machine, one a line: its directory, the
+# branch it has checked out (refs/heads/..., or the one a rebase part way
+# through holds), whether that directory is there, whether an agent is in it,
+# and the minutes its screen has been still.  --worktrees prints this.
+here_worktrees() {
+    local root=$SRC/$1 dir branch gd f run idle sessions agent
+    [ -d "$root/.git" ] || return 0
+    # Every agent's sessions, asked for once rather than once a worktree.
+    sessions=$(for agent in claude antigravity copilot opencode kilo codex; do
+                   tmux -L "$agent" ls -F '#{session_name}' 2>/dev/null
+               done)
+    git -C "$root" worktree list --porcelain |
+        awk '/^worktree / { if (d != "") print d "\t" b; d = substr($0, 10); b = "" }
+             /^branch /   { b = substr($0, 8) }
+             END          { if (d != "") print d "\t" b }' |
+        while IFS=$'\t' read -r dir branch; do
+            run=0 idle=0
+            if grep -qxF -- "$(ai_ask_session "$dir")" <<<"$sessions"; then
+                run=1 idle=$(idle_for "$dir")
+            fi
+            printf '%s\t%s\t%s\t%s\t%s\n' "$dir" "$branch" \
+                   "$([ -d "$dir" ] && echo 1 || echo 0)" "$run" "$idle"
+        done
+    # A worktree part way through a rebase is listed as detached, yet still
+    # holds its branch.
+    for gd in "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)"/worktrees/*/; do
+        for f in "$gd"rebase-merge/head-name "$gd"rebase-apply/head-name; do
+            [ -f "$f" ] && printf '%s\t%s\t0\t0\t0\n' "$gd" "$(cat "$f")"
+        done
+    done
+}
+
+# Ask every machine for its worktrees of REPO, into worktrees[REPO] as lines
+# of host, then here_worktrees' fields.  A machine that does not answer is
+# noted in down_hosts and left out: nothing is started on it, and what it has
+# at work is not known.
+survey_hosts() {
+    local repo=$1 host out
+    worktrees[$repo]=
+    while IFS= read -r host; do
+        [[ " ${down_hosts[*]} " == *" $host "* ]] && continue
+        if ai_ask_host_here "$host"; then
+            out=$(here_worktrees "$repo")
+        elif ! out=$(ai_ask_on "$host" 120 "ai-auto --worktrees $(printf '%q' "$repo")" 2>/dev/null); then
+            say "$(host_name "$host") did not answer, or its ai-auto has no --worktrees" \
+                "(git pull there); nothing is started on it this pass" >&2
+            down_hosts+=("$host")
+            continue
+        fi
+        [ -n "$out" ] && worktrees[$repo]+=$(sed "s|^|$host"$'\t'"|" <<<"$out")$'\n'
+    done < <(ai_ask_hosts)
+}
+
+# The worktree of REPO for KIND (issue or pr) NUMBER on any machine, as
+# "host<TAB>dir", named as ai_ask_existing names them; one with an agent in it
+# first.  Fails when there is none.
+wt_find() {
+    local repo=$1 kind=$2 n=$3 parent=$SRC
+    awk -F'\t' -v a="$parent/$repo-$kind$n" -v pre="$parent/$repo-" -v suf="-$kind$n" '
+        $4 == 1 && ($2 == a || (index($2, pre) == 1 && length($2) > length(pre suf) &&
+                                substr($2, length($2) - length(suf) + 1) == suf)) {
+            if ($5 == 1) { print $1 "\t" $2; found = 1; exit }
+            if (first == "") first = $1 "\t" $2
+        }
+        END { if (!found && first != "") print first; exit !(found || first != "") }' \
+        <<<"${worktrees[$repo]}"
+}
+
+# Whether an agent is in DIR of REPO, on any machine.
+wt_running() {
+    awk -F'\t' -v d="$2" '$2 == d && $5 == 1 { f = 1 } END { exit !f }' <<<"${worktrees[$1]}"
+}
+
+# Whether DIR of REPO is there, on any machine.
+wt_exists() {
+    awk -F'\t' -v d="$2" '$2 == d && $4 == 1 { f = 1 } END { exit !f }' <<<"${worktrees[$1]}"
+}
+
+# Minutes the agent in DIR of REPO has been still, on whichever machine it is.
+wt_idle() {
+    awk -F'\t' -v d="$2" '$2 == d && $5 == 1 { print $6; f = 1; exit }
+                          END { if (!f) print 0 }' <<<"${worktrees[$1]}"
+}
+
+# Whether BRANCH (without refs/heads/) of REPO is checked out in a worktree
+# other than DIR, on any machine: an issue agent's stack, say, which a second
+# agent should not be set to work on beside it.
+wt_branch_elsewhere() {
+    awk -F'\t' -v b="refs/heads/$2" -v d="$3" '$3 == b && $2 != d { f = 1 }
+                                               END { exit !f }' <<<"${worktrees[$1]}"
+}
+
+# The per cent of memory in use on HOST, or nothing when it does not answer.
+host_mem() {
+    local used _
+    read -r used _ < <(ai_ask_free "$1") && printf '%s' "$used"
+}
+
+# Where to start KIND NUMBER of REPO, as "host mem_used": where its worktree
+# already is, where it was paused, or else the machine with the most free (see
+# ai_ask_free_here).  An agent takes a while to grow to its full size, so each
+# one started on a machine this pass counts against it AI_AUTO_START_COST
+# points (5), or a pass would put every one on the same machine.  Fails when
+# the machine cannot be reached.
+place() {
+    local repo=$1 kind=$2 n=$3 hw host used
+    [ "$kind" = fix ] && kind=pr
+    if hw=$(wt_find "$repo" "$kind" "$n"); then
+        host=${hw%%$'\t'*}
+    elif [ -n "${paused_host[$repo#$2#$n]-}" ]; then
+        host=${paused_host[$repo#$2#$n]}
+    else
+        local h u score best_score=-1
+        while IFS= read -r h; do
+            [[ " ${down_hosts[*]} " == *" $h "* ]] && continue
+            read -r u score < <(ai_ask_free "$h") && [ -n "$score" ] || continue
+            score=$(( score - ${started_on[$h]:-0} * ${AI_AUTO_START_COST:-5} ))
+            [ "$score" -gt "$best_score" ] && host=$h used=$u best_score=$score
+        done < <(ai_ask_hosts)
+        [ -n "${host-}" ] || return 1
+        printf '%s %s\n' "$host" "$used"
+        return 0
+    fi
+    [[ " ${down_hosts[*]} " == *" $host "* ]] && return 1
+    used=$(host_mem "$host") || return 1
+    printf '%s %s\n' "$host" "$used"
+}
+
+# Note the agent of KIND on REPO#N in DIR on HOST, still for IDLE minutes, as
+# finished, for WHY, to be ended -- once it is idle: one still busy is left to
+# finish what it is saying.
+finished() {
+    local kind=$1 repo=$2 n=$3 d=$4 idle=$5 host=$6 why=$7
+    [ "$idle" -ge "$idle_limit" ] || return 0
+    finished_agents+=("$repo"$'\t'"$kind"$'\t'"$n"$'\t'"$d"$'\t'"$host"$'\t'"$why")
+}
+
+# Count the agent of KIND on REPO#N in DIR on HOST, still for IDLE minutes, as
+# at work, unless it is idle.
 at_work() {
-    local kind=$1 repo=$2 n=$3 d=$4 idle line
-    idle=$(idle_for "$d")
-    line=$(printf '%-6s %s#%s  idle %sm  %s' "$kind" "$repo" "$n" "$idle" "$d")
+    local kind=$1 repo=$2 n=$3 d=$4 idle=$5 host=$6 line
+    line=$(printf '%-6s %s#%s  idle %sm  %s:%s' "$kind" "$repo" "$n" "$idle" \
+                  "$(host_name "$host")" "$d")
     if [ "$idle" -ge "$idle_limit" ]; then
         idle_lines+=("$line")
-        idle_agents+=("$idle"$'\t'"$repo"$'\t'"$kind"$'\t'"$n"$'\t'"$d")
+        idle_agents+=("$idle"$'\t'"$repo"$'\t'"$kind"$'\t'"$n"$'\t'"$d"$'\t'"$host")
         return
     fi
     busy_lines+=("$line")
@@ -316,50 +504,52 @@ survey_repo() {
         "\(n(.reviewed and (.draft | not) and (.problems | index("changes")))) changes), " +
         "\(n(.reviewed and (.draft | not) and (.problems | length == 0))) reviewed and clean"' <<<"$prs")
 
-    # Agents at work.
+    # Agents at work, on every machine.
+    survey_hosts "$repo"
     busy_issues[$repo]=0 busy_prs[$repo]=0 busy_fixes[$repo]=0
-    while IFS= read -r d; do
+    local host branch there run idle
+    while IFS=$'\t' read -r host d branch there run idle; do
+        [ "$run" = 1 ] || continue
         b=$(basename -- "$d")
         if [[ $b =~ ^$repo-issue([0-9]+)$ ]]; then
             n=${BASH_REMATCH[1]}
-            ai_ask_agent_running "$d" || continue
             if ! jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$issues" >/dev/null; then
-                finished issue "$repo" "$n" "$d" "the issue is closed"
+                finished issue "$repo" "$n" "$d" "$idle" "$host" "the issue is closed"
                 continue
             fi
             # Finished once any pull request for it is on GitHub, open,
             # merged or closed: from issue-<N>, or any part of its stack.
             if jq -e --arg re "^issue-$n(-part[0-9]+)?\$" 'any(.[]; .headRefName | test($re))' \
                   <<<"$heads" >/dev/null; then
-                finished issue "$repo" "$n" "$d" "its pull request is up"
+                finished issue "$repo" "$n" "$d" "$idle" "$host" "its pull request is up"
                 continue
             fi
-            at_work issue "$repo" "$n" "$d"
+            at_work issue "$repo" "$n" "$d" "$idle" "$host"
         elif [[ $b =~ ^$repo-.*pr([0-9]+)$ ]]; then
             n=${BASH_REMATCH[1]}
-            ai_ask_agent_running "$d" || continue
             # Not reviewed since its last commit: reviewing.  Reviewed, with
             # something still wrong: fixing.  Reviewed and clean: done.
             if jq -e --argjson n "$n" 'any(.[]; .number == $n and (.reviewed | not))' \
                   <<<"$prs" >/dev/null; then
-                at_work pr "$repo" "$n" "$d"
+                at_work pr "$repo" "$n" "$d" "$idle" "$host"
             elif [ -n "${fix_why[$repo#$n]-}" ]; then
-                at_work fix "$repo" "$n" "$d"
+                at_work fix "$repo" "$n" "$d" "$idle" "$host"
             elif jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$prs" >/dev/null; then
-                finished pr "$repo" "$n" "$d" "reviewed, with nothing left to fix"
+                finished pr "$repo" "$n" "$d" "$idle" "$host" "reviewed, with nothing left to fix"
             else
-                finished pr "$repo" "$n" "$d" "the pull request is closed or merged"
+                finished pr "$repo" "$n" "$d" "$idle" "$host" "the pull request is closed or merged"
             fi
         fi
-    done < <(git -C "$root" worktree list --porcelain | sed -n 's/^worktree //p')
+    done <<<"${worktrees[$repo]}"
 
     # Paused agents to resume, ahead of anything new: still open, not
     # finished, and with no agent back at work on them.  The rest are done
     # with, and dropped from the list.
-    local kind dir flag resume_issues= resume_prs= resume_fixes=
+    local kind dir flag phost resume_issues= resume_prs= resume_fixes=
     held[$repo]=
-    while read -r -u 3 kind n dir flag; do
-        if ai_ask_agent_running "$dir"; then unpause "$repo" "$kind" "$n"; continue; fi
+    while read -r -u 3 kind n dir flag phost; do
+        if wt_running "$repo" "$dir"; then unpause "$repo" "$kind" "$n"; continue; fi
+        [ -n "$phost" ] && paused_host[$repo#$kind#$n]=$phost
         # Paused for being idle: kept off every list below until you pick it
         # back up yourself, or its work is finished.
         if [ "$flag" = idle ]; then
@@ -368,26 +558,26 @@ survey_repo() {
                        ! jq -e --arg re "^issue-$n(-part[0-9]+)?\$" \
                             'any(.[]; .headRefName | test($re))' <<<"$heads" >/dev/null ;;
                 *)     jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$prs" >/dev/null ;;
-            esac && [ -d "$dir" ] && { held[$repo]+="$kind $n"$'\n'; continue; }
+            esac && wt_exists "$repo" "$dir" && { held[$repo]+="$kind $n"$'\n'; continue; }
             unpause "$repo" "$kind" "$n"
             continue
         fi
         case $kind in
             issue)
-                if [ -d "$dir" ] &&
+                if wt_exists "$repo" "$dir" &&
                    jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$issues" >/dev/null &&
                    ! jq -e --arg re "^issue-$n(-part[0-9]+)?\$" \
                         'any(.[]; .headRefName | test($re))' <<<"$heads" >/dev/null
                 then resume_issues+="$n"$'\t'"(resume)"$'\n'
                 else unpause "$repo" issue "$n"; fi ;;
             pr)
-                if [ -d "$dir" ] &&
+                if wt_exists "$repo" "$dir" &&
                    jq -e --argjson n "$n" 'any(.[]; .number == $n and (.reviewed | not))' \
                       <<<"$prs" >/dev/null
                 then resume_prs+="$n"$'\n'
                 else unpause "$repo" pr "$n"; fi ;;
             fix)
-                if [ -d "$dir" ] && [ -n "${fix_why[$repo#$n]-}" ]
+                if wt_exists "$repo" "$dir" && [ -n "${fix_why[$repo#$n]-}" ]
                 then resume_fixes+="$n"$'\t'"(resume)"$'\n'
                 else unpause "$repo" fix "$n"; fi ;;
         esac
@@ -408,39 +598,29 @@ survey_repo() {
             | .[] | \"\(.number)\t\(.title)\"" <<<"$issues" |
             ai_ask_unstarted "$root" issue |
             while IFS= read -r line; do
+                wt_find "$repo" issue "${line%%$'\t'*}" >/dev/null && continue
                 skipped "$repo" issue "${line%%$'\t'*}" && continue
                 grep -qx "issue ${line%%$'\t'*}" <<<"${held[$repo]}" && continue
                 printf '%s\n' "$line"
             done)
 
     # Pull requests to take: not drafts, not reviewed, no agent in their
-    # worktree, and whose branch is not checked out in some other worktree --
-    # an issue agent's stack, say -- since gh cannot check it out a second time.
-    local wts number head
-    wts=$(git -C "$root" worktree list --porcelain)
-    # A worktree part way through a rebase is listed as detached, yet still
-    # holds its branch: add those branches as though checked out.
-    local gd f
-    for gd in "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)"/worktrees/*/; do
-        for f in "$gd"rebase-merge/head-name "$gd"rebase-apply/head-name; do
-            [ -f "$f" ] && wts+=$'\nworktree '"$gd"$'\n'"branch $(cat "$f")"
-        done
-    done
+    # worktree, and whose branch is not checked out in some other worktree, on
+    # any machine -- an issue agent's stack, say -- since gh cannot check it
+    # out a second time, and two agents on one branch would trip each other up.
+    local number head
     cand_prs[$repo]=$resume_prs$(
         jq -r --argjson oldest "$oldest" '
             [ .[] | select((.draft or .reviewed) | not) ]
             | sort_by(.createdAt) | if $oldest == 1 then . else reverse end
             | .[] | "\(.number)\t\(.head)"' <<<"$prs" |
         while IFS=$'\t' read -r number head; do
-            d=$(ai_ask_existing "$root" pr "$number" "$wts") || d=
-            [ -n "$d" ] && ai_ask_agent_running "$d" && continue
+            d=$(wt_find "$repo" pr "$number") && d=${d#*$'\t'} || d=
+            [ -n "$d" ] && wt_running "$repo" "$d" && continue
             skipped "$repo" pr "$number" && continue
             grep -qE "^(pr|fix) $number\$" <<<"${held[$repo]}" && continue
             grep -qx "$number" <<<"$resume_prs" && continue
-            awk -v d="$d" -v b="branch refs/heads/$head" '
-                /^worktree / { w = substr($0, 10) }
-                $0 == b && w != d { found = 1 }
-                END { exit !found }' <<<"$wts" && continue
+            wt_branch_elsewhere "$repo" "$head" "$d" && continue
             printf '%s\n' "$number"
         done)
 
@@ -457,17 +637,14 @@ survey_repo() {
             | .[] | "\(.number)\t\(.head)"' <<<"$prs" |
         while IFS=$'\t' read -r number head; do
             why=${fix_why[$repo#$number]}
-            d=$(ai_ask_existing "$root" pr "$number" "$wts") || d=
-            [ -n "$d" ] && ai_ask_agent_running "$d" &&
-                [ "$(idle_for "$d")" -lt "$idle_limit" ] && continue
+            d=$(wt_find "$repo" pr "$number") && d=${d#*$'\t'} || d=
+            [ -n "$d" ] && wt_running "$repo" "$d" &&
+                [ "$(wt_idle "$repo" "$d")" -lt "$idle_limit" ] && continue
             skipped "$repo" fix "$number" && continue
             grep -qE "^(pr|fix) $number\$" <<<"${held[$repo]}" && continue
             grep -q "^$number"$'\t' <<<"$resume_fixes" && continue
             fixed_already "$repo" "$number" "${fix_last[$repo#$number]}" "$why" && continue
-            awk -v d="$d" -v b="branch refs/heads/$head" '
-                /^worktree / { w = substr($0, 10) }
-                $0 == b && w != d { found = 1 }
-                END { exit !found }' <<<"$wts" && continue
+            wt_branch_elsewhere "$repo" "$head" "$d" && continue
             printf '%s\t%s\n' "$number" "$why"
         done)
 }
@@ -484,10 +661,12 @@ skipped() {
 }
 skip() { printf '%s %s %s %s %s\n' "$(date +%s)" "$1" "$2" "$3" "$4" >>"$SKIP_FILE"; }
 
-# Agents --stop ended, as lines of "repo kind number dir".
+# Agents --stop ended, as lines of "repo kind number dir flag host": flag is
+# idle for one paused while idle, - otherwise, and host the machine it was on
+# (none, in a line from before there were two, for this one).
 paused_in() {
     [ -f "$PAUSED" ] || return 0
-    awk -v r="$1" '$1 == r { print $2, $3, $4, $5 }' "$PAUSED"
+    awk -v r="$1" '$1 == r { print $2, $3, $4, ($5 == "" ? "-" : $5), $6 }' "$PAUSED"
 }
 unpause() {
     [ -f "$PAUSED" ] || return 0
@@ -495,41 +674,51 @@ unpause() {
         >"$PAUSED.new" && mv -f -- "$PAUSED.new" "$PAUSED"
 }
 
-# Per cent of memory in use, as the kernel counts what is available.
-mem_used() {
-    awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 }
-         END { printf "%d", (t - a) * 100 / t }' /proc/meminfo
+# End the agent in worktree DIR on HOST, keeping its worktree and
+# conversation.
+end_agent() {
+    local d=$1 host=${2-}
+    if [ -z "$host" ] || ai_ask_host_here "$host"; then
+        tmux -L "$AGENT" kill-session -t "=$(ai_ask_session "$d")" 2>/dev/null
+    else
+        ai_ask_on "$host" 30 "tmux -L $(printf '%q' "$AGENT") kill-session -t $(printf '%q' "=$(ai_ask_session "$d")")" 2>/dev/null
+    fi
 }
 
-# End the agent in worktree DIR, keeping its worktree and conversation.
-end_agent() {
-    tmux -L "$AGENT" kill-session -t "=$(ai_ask_session "$1")" 2>/dev/null
+# Whether an agent is at work in DIR on HOST.
+agent_running_on() {
+    local d=$1 host=${2-}
+    if [ -z "$host" ] || ai_ask_host_here "$host"; then
+        [ -d "$d" ] && ai_ask_agent_running "$d"
+    else
+        ai_ask_on "$host" 30 "[ -d $(printf '%q' "$d") ] && tmux -L $(printf '%q' "$AGENT") has-session -t $(printf '%q' "=$(ai_ask_session "$d")")" >/dev/null 2>&1
+    fi
 }
 
 # End the idle agents whose work is finished: see the top.
 end_finished() {
-    local entry repo kind n d why
+    local entry repo kind n d host why
     for entry in "${finished_agents[@]}"; do
-        IFS=$'\t' read -r repo kind n d why <<<"$entry"
-        if [ "$dry" = 1 ]; then say "would end: $kind $repo#$n in $d ($why)"; continue; fi
-        end_agent "$d" && note "ended $kind $repo#$n in $d: finished, $why"
+        IFS=$'\t' read -r repo kind n d host why <<<"$entry"
+        if [ "$dry" = 1 ]; then say "would end: $kind $repo#$n in $d on $(host_name "$host") ($why)"; continue; fi
+        end_agent "$d" "$host" && note "ended $kind $repo#$n in $d on $(host_name "$host"): finished, $why"
     done
 }
 
-# While memory is at or over the limit, pause the idle agents, the one idle
-# longest first, giving each a moment to let its memory go.  They are listed
-# in $PAUSED as idle, not to be resumed by ai-auto.
+# On each machine where memory is at or over the limit, pause the idle agents,
+# the one idle longest first, giving each a moment to let its memory go.  They
+# are listed in $PAUSED as idle, not to be resumed by ai-auto.
 make_room() {
-    local idle repo kind n d
-    [ "$(mem_used)" -ge "$mem_limit" ] || return 0
-    while IFS=$'\t' read -r idle repo kind n d; do
+    local idle repo kind n d host used
+    while IFS=$'\t' read -r idle repo kind n d host; do
         [ -n "$d" ] || continue
-        [ "$dry" = 1 ] || [ "$(mem_used)" -ge "$mem_limit" ] || break
-        if [ "$dry" = 1 ]; then say "would pause (if memory still short): $kind $repo#$n in $d, idle ${idle}m"; continue; fi
-        end_agent "$d" || continue
+        used=$(host_mem "$host") || continue
+        [ "$used" -ge "$mem_limit" ] || continue
+        if [ "$dry" = 1 ]; then say "would pause: $kind $repo#$n in $d on $(host_name "$host"), idle ${idle}m, memory ${used}%"; continue; fi
+        end_agent "$d" "$host" || continue
         unpause "$repo" "$kind" "$n"
-        printf '%s %s %s %s idle\n' "$repo" "$kind" "$n" "$d" >>"$PAUSED"
-        note "paused $kind $repo#$n in $d: idle ${idle}m, memory short (not resumed by ai-auto)"
+        printf '%s %s %s %s idle %s\n' "$repo" "$kind" "$n" "$d" "$host" >>"$PAUSED"
+        note "paused $kind $repo#$n in $d on $(host_name "$host"): idle ${idle}m, memory ${used}% (not resumed by ai-auto)"
         sleep 3
     done < <(printf '%s\n' "${idle_agents[@]}" | sort -t$'\t' -k1,1nr)
 }
@@ -537,22 +726,22 @@ make_room() {
 # End every agent ai-auto started that is still running, keeping its
 # worktree and conversation, and list it in $PAUSED to be resumed.
 stop_all() {
-    local fn repo n dir kind session count=0
-    while read -r -u 3 fn repo n dir; do
+    local fn repo n dir host kind count=0
+    while read -r -u 3 fn repo n dir host; do
         kind=${fn#claude-}
         [ -n "$dir" ] || case $kind in
             issue)  dir=$SRC/$repo-issue$n ;;
             pr|fix) dir=$(ai_ask_existing "$SRC/$repo" pr "$n" 2>/dev/null) || continue ;;
         esac
-        [ -d "$dir" ] && ai_ask_agent_running "$dir" || continue
-        session=$(ai_ask_session "$dir")
-        if [ "$dry" = 1 ]; then say "would stop: $fn $repo#$n in $dir"; continue; fi
-        tmux -L "$AGENT" kill-session -t "=$session" 2>/dev/null || continue
+        [ -n "$host" ] || host=$(this_host)
+        agent_running_on "$dir" "$host" || continue
+        if [ "$dry" = 1 ]; then say "would stop: $fn $repo#$n in $dir on $(host_name "$host")"; continue; fi
+        end_agent "$dir" "$host" || continue
         unpause "$repo" "$kind" "$n"
-        printf '%s %s %s %s\n' "$repo" "$kind" "$n" "$dir" >>"$PAUSED"
-        note "stopped $fn $repo#$n in $dir (paused, to resume)"
+        printf '%s %s %s %s - %s\n' "$repo" "$kind" "$n" "$dir" "$host" >>"$PAUSED"
+        note "stopped $fn $repo#$n in $dir on $(host_name "$host") (paused, to resume)"
         count=$(( count + 1 ))
-    done 3< <(sed -nE 's/^[0-9-]+ [0-9:]+ started (claude-(issue|pr|fix)) ([^#]+)#([0-9]+)( in (.*))?$/\1 \3 \4 \6/p' < <(tac "$LOG") |
+    done 3< <(sed -nE 's/^[0-9-]+ [0-9:]+ started (claude-(issue|pr|fix)) ([^#]+)#([0-9]+)( in ([^ ]*))?( on (.*))?$/\1 \3 \4 \6 \8/p' < <(tac "$LOG") |
              awk '!seen[$1" "$2" "$3]++')
     [ "$dry" = 1 ] || say "stopped $count agents; ai-auto resumes them as memory allows"
 }
@@ -605,34 +794,28 @@ pr_worktree() {
     printf '%s' "$wt"
 }
 
-# Start claude on KIND (issue or pr) NUMBER of REPO in Emacs.  Everything slow
-# -- the worktree, gh, the pull request's target -- is done here first, so all
-# Emacs is asked to do is open the agent's buffer and hand it the prompt: a
+# Start claude on KIND (issue, pr or fix) NUMBER of REPO in this machine's
+# Emacs; for a fix, WHY is what is wrong with it.  Everything slow -- the
+# worktree, gh, the pull request's target -- is done here first, so all Emacs
+# is asked to do is open the agent's buffer and hand it the prompt: a
 # claude-issue or claude-pr left to do it all would hold Emacs up for seconds
-# at a time, and a C-g in that time would cut it off.
-start() {
-    local repo=$1 kind=$2 number=$3 root=$SRC/$1 fn wt text elisp out try
-    local remote target keep_up why call
+# at a time, and a C-g in that time would cut it off.  Prints the worktree it
+# started in; or, failing, the reason, with status 2 when it is worth passing
+# over for a day (no worktree could be made) and 1 otherwise.  --start-here
+# runs this, for an ai-auto on another machine.
+start_here() {
+    local repo=$1 kind=$2 number=$3 why=${4-} root=$SRC/$1 fn wt text elisp out try
+    local remote target keep_up call
     case $kind in issue) fn=claude-issue ;; pr) fn=claude-pr ;; fix) fn=claude-fix ;; esac
-    if [ "$dry" = 1 ]; then
-        say "would start: $fn $repo#$number"
-        return 0
-    fi
     case $kind in
         issue)
-            wt=$(issue_worktree "$root" "$number") || {
-                note "FAILED $fn $repo#$number: $wt (skipped for a day)"
-                skip "$repo" "$kind" "$number" worktree
-                return 1; }
+            wt=$(issue_worktree "$root" "$number") || { printf '%s' "$wt"; return 2; }
             text="(format-spec ai-issue-prompt
                     \`((?i . $(el_str "$number"))
                       (?r . ,(ai-ask--reviewer \"claude\"))
                       (?t . $(el_str "$(ai_ask_issue_target "$root")"))))" ;;
         pr)
-            wt=$(pr_worktree "$root" "$number") || {
-                note "FAILED $fn $repo#$number: $wt (skipped for a day)"
-                skip "$repo" "$kind" "$number" checkout
-                return 1; }
+            wt=$(pr_worktree "$root" "$number") || { printf '%s' "$wt"; return 2; }
             { IFS= read -r remote; IFS= read -r target; IFS= read -r keep_up; } \
                 < <(ai_ask_pr_target "$root" "$number" ai-auto 2>/dev/null)
             text="(format-spec ai-pr-prompt
@@ -642,12 +825,8 @@ start() {
                       (?t . $(el_str "${target:-main}"))
                       (?m . $(el_str "$keep_up"))))" ;;
         fix)
-            why=${fix_why[$repo#$number]-}
-            [ -n "$why" ] || { note "FAILED $fn $repo#$number: nothing wrong with it now"; return 1; }
-            wt=$(pr_worktree "$root" "$number") || {
-                note "FAILED $fn $repo#$number: $wt (skipped for a day)"
-                skip "$repo" "$kind" "$number" checkout
-                return 1; }
+            [ -n "$why" ] || { printf 'nothing wrong with it now'; return 1; }
+            wt=$(pr_worktree "$root" "$number") || { printf '%s' "$wt"; return 2; }
             { IFS= read -r remote; IFS= read -r target; IFS= read -r keep_up; } \
                 < <(ai_ask_pr_target "$root" "$number" ai-auto 2>/dev/null)
             text="(format-spec ai-fix-prompt
@@ -657,7 +836,11 @@ start() {
                       (?t . $(el_str "${target:-main}"))
                       (?m . $(el_str "$keep_up"))
                       (?w . $(el_str "$(why_words "$why")"))))" ;;
+        *) printf 'no kind %s' "$kind"; return 1 ;;
     esac
+    # What claude-issue or claude-pr on another machine was asked to ask, when
+    # it was edited there: it is asked instead.
+    [ -n "${AI_AUTO_TEXT-}" ] && [ "$kind" != fix ] && text=$(el_str "$AI_AUTO_TEXT")
     # A fix goes to the pull request's worktree through ai-gh--start, with the
     # request as AGAIN too: so a review agent still there, finished, is asked
     # for the fix rather than left be, and a claude picking up a conversation
@@ -670,7 +853,10 @@ start() {
         *)   call="($fn $(el_str "$number") $text)" ;;
     esac
     # yes-or-no-p answers no: nothing should ask, and no one is there to answer.
-    elisp="(let ((default-directory $(el_str "$root/")))
+    # The machine is already chosen, so claude-issue and claude-pr are not to
+    # choose it again (ai-gh-place-on-freest).
+    elisp="(let ((default-directory $(el_str "$root/"))
+                 (ai-gh-place-on-freest nil))
               (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) nil))
                         ((symbol-function 'y-or-n-p) (lambda (&rest _) nil)))
                 ($( [ "$pop" = 1 ] && echo progn || echo save-window-excursion )
@@ -678,17 +864,56 @@ start() {
               t)"
     for try in 1 2; do
         if out=$(timeout 300 emacsclient --eval "$elisp" 2>&1 9>&-); then
-            note "started $fn $repo#$number in $wt"
-            [ "$kind" = fix ] &&
-                printf '%s %s %s %s %s\n' "$(date +%s)" "$repo" "$number" \
-                       "${fix_last[$repo#$number]}" "$why" >>"$FIXED"
+            printf '%s' "$wt"
             return 0
         fi
         # A quit -- a C-g in Emacs as it ran -- is worth one more go.
         case $out in *Quit*) [ "$try" = 1 ] && sleep 5 && continue ;; esac
         break
     done
-    note "FAILED $fn $repo#$number: $out"
+    printf '%s' "$out"
+    return 1
+}
+
+# Start claude on KIND NUMBER of REPO, on the machine `place' picks: here, or
+# through --start-here on another.  Status 3 when that machine has no memory
+# to spare (at or over --mem), 1 when it could not be started.
+start() {
+    local repo=$1 kind=$2 number=$3 fn host used why= out status
+    case $kind in issue) fn=claude-issue ;; pr) fn=claude-pr ;; fix) fn=claude-fix ;; esac
+    [ "$kind" = fix ] && why=${fix_why[$repo#$number]-}
+    if ! read -r host used < <(place "$repo" "$kind" "$number") || [ -z "${used-}" ]; then
+        say "cannot start $fn $repo#$number: its machine did not answer"
+        return 1
+    fi
+    if [ "$used" -ge "$mem_limit" ]; then
+        say "memory ${used}% in use on $(host_name "$host"), at or over $mem_limit%: not starting $fn $repo#$number"
+        return 3
+    fi
+    started_on[$host]=$(( ${started_on[$host]:-0} + 1 ))
+    if [ "$dry" = 1 ]; then
+        say "would start: $fn $repo#$number on $(host_name "$host") (memory ${used}%)"
+        return 0
+    fi
+    if ai_ask_host_here "$host"; then
+        out=$(start_here "$repo" "$kind" "$number" "$why")
+    else
+        out=$(ai_ask_on "$host" 700 "ai-auto --start-here $(printf '%q ' "$repo" "$kind" "$number" "$why")" 2>&1)
+    fi
+    status=$?
+    if [ "$status" = 0 ]; then
+        note "started $fn $repo#$number in $out on $host"
+        [ "$kind" = fix ] &&
+            printf '%s %s %s %s %s\n' "$(date +%s)" "$repo" "$number" \
+                   "${fix_last[$repo#$number]}" "$why" >>"$FIXED"
+        return 0
+    fi
+    if [ "$status" = 2 ]; then
+        note "FAILED $fn $repo#$number on $(host_name "$host"): $out (skipped for a day)"
+        skip "$repo" "$kind" "$number" "$([ "$kind" = issue ] && echo worktree || echo checkout)"
+    else
+        note "FAILED $fn $repo#$number on $(host_name "$host"): $out"
+    fi
     return 1
 }
 
@@ -720,14 +945,23 @@ fill() {
             got=$(head -n1 <<<"${queue[$repo]}")
             [ -n "$got" ] || continue
             queue[$repo]=$(tail -n +2 <<<"${queue[$repo]}")
-            if [ "$(mem_used)" -ge "$mem_limit" ]; then
-                say "memory $(mem_used)% in use, at or over $mem_limit%: starting nothing more"
-                full=1
-                break 2
-            fi
             # A failure still moves the queue on, so the next one is tried.
+            # The machine it would go on being short of memory stops the pass
+            # when that was the freest one there is; when it had to go there,
+            # where its worktree is, the next is tried.
             progress=1
-            start "$repo" "$kind" "$got" || continue
+            start "$repo" "$kind" "$got"
+            case $? in
+                0) ;;
+                3) if ! wt_find "$repo" "${kind/fix/pr}" "$got" >/dev/null &&
+                      [ -z "${paused_host[$repo#$kind#$got]-}" ]; then
+                       say "starting nothing more: no machine has memory to spare"
+                       full=1
+                       break 2
+                   fi
+                   continue ;;
+                *) continue ;;
+            esac
             if [ "$per_repo" = 1 ]; then left[$repo]=$(( left[$repo] - 1 ))
             else free=$(( free - 1 )); fi
         done
@@ -738,7 +972,8 @@ pass() {
     full=0
     busy_lines=() idle_lines=() idle_agents=() finished_agents=()
     busy_issues=() busy_prs=() busy_fixes=() cand_issues=() cand_prs=() cand_fixes=()
-    fix_why=() fix_last=() standing=() held=()
+    fix_why=() fix_last=() standing=() held=() worktrees=() paused_host=() down_hosts=()
+    started_on=()
     local repo
     for repo in "${REPOS[@]}"; do survey_repo "$repo"; done
 
@@ -749,11 +984,15 @@ pass() {
         done
         say "At work (${max_fixes} fix / ${max_prs} pr / ${max_issues} issue slots$([ "$per_repo" = 1 ] && echo ' per repo')):"
         [ ${#busy_lines[@]} -gt 0 ] && printf '  %s\n' "${busy_lines[@]}" || say "  none"
-        say "Memory: $(mem_used)% in use; starting stops at ${mem_limit}%"
+        local host used
+        while IFS= read -r host; do
+            used=$(host_mem "$host") || used='?'
+            say "Memory on $(host_name "$host"): ${used}% in use; starting there stops at ${mem_limit}%"
+        done < <(ai_ask_hosts)
         say "Paused, to resume first:"
-        grep -v ' idle$' "$PAUSED" 2>/dev/null | sed 's/^/  /' | grep . || say "  none"
+        awk '$5 != "idle" { print "  " $1, $2, $3, $4, $6 }' "$PAUSED" 2>/dev/null | grep . || say "  none"
         say "Paused while idle, for you to pick back up (claude-issue / claude-pr):"
-        grep ' idle$' "$PAUSED" 2>/dev/null | sed 's/ idle$//; s/^/  /' | grep . || say "  none"
+        awk '$5 == "idle" { print "  " $1, $2, $3, $4, $6 }' "$PAUSED" 2>/dev/null | grep . || say "  none"
         say "Idle, not counted (still for ${idle_limit}m or more):"
         [ ${#idle_lines[@]} -gt 0 ] && printf '  %s\n' "${idle_lines[@]}" || say "  none"
         for repo in "${REPOS[@]}"; do
@@ -773,6 +1012,11 @@ pass() {
     fill pr "$max_prs" cand_prs busy_prs
     fill issue "$max_issues" cand_issues busy_issues
 }
+
+case $here in
+    worktrees) here_worktrees "${here_args[0]}"; exit 0 ;;
+    start)     start_here "${here_args[@]}"; exit ;;
+esac
 
 if [ "$stop" = 1 ]; then stop_all; exit 0; fi
 

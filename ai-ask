@@ -21,6 +21,8 @@
 #                   anything `date -d' reads); it is passed over until then
 #   AI_SEND_QUIET   seconds of stillness that mean the agent is waiting (3)
 #   AI_SEND_TIMEOUT seconds to wait for that before giving up (120)
+#   AI_HOSTS        the machines the agents are shared between, as ssh reaches
+#                   them (default "192.168.1.193 192.168.1.7": sys76 and dev1)
 
 # The session name ai-tmux derives for a directory, which the caller gives it
 # back as <AGENT>_TMUX_SESSION so that the watcher knows which pane to type
@@ -449,4 +451,71 @@ ai_ask_when_ready() {
              "$socket never settled; ask it about $what yourself" 2>/dev/null
     ) </dev/null >/dev/null 2>&1 &
     disown
+}
+
+# ------------------------------------------------------------------ machines
+#
+# The agents are shared between the machines of AI_HOSTS, which have the same
+# home directory layout and this same configuration: each runs its own tmux
+# servers and Emacs, and reaches the others over ssh with no password asked.
+
+# The machines, one a line.
+ai_ask_hosts() {
+    printf '%s\n' ${AI_HOSTS:-192.168.1.193 192.168.1.7}
+}
+
+# Whether HOST is the machine this runs on.
+ai_ask_host_here() {
+    case $1 in localhost|127.0.0.1|"$(hostname)") return 0 ;; esac
+    ip -4 -o addr 2>/dev/null | awk '{ sub("/.*", "", $4); print $4 }' | grep -qxF -- "$1"
+}
+
+# Run the shell COMMAND on HOST, giving up after SECONDS: here directly, on any
+# other machine over ssh, with ~/.local/bin on the PATH a login there would
+# have.  Its status is COMMAND's, 124 when it ran out of time, 255 when ssh
+# could not get there.
+ai_ask_on() {
+    local host=$1 seconds=$2 command=$3
+    if ai_ask_host_here "$host"; then
+        timeout "$seconds" bash -c "$command"
+    else
+        timeout "$seconds" ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" \
+            "export PATH=\$HOME/.local/bin:\$PATH; $command" </dev/null
+    fi
+}
+
+# What a machine has free, as "MEM_USED SCORE": the per cent of its memory in
+# use, as the kernel counts what is available -- what ai-auto's --mem goes by
+# -- and a score of what it has spare of whichever it is shorter of, memory or
+# processor: the lesser of the per cent of memory free and the per cent of its
+# processors not loaded.  Plenty of one is no use when the other has run out.
+ai_ask_free_here() {
+    awk -v cpus="$(nproc)" '
+        FILENAME == "/proc/meminfo" && /^MemTotal:/     { t = $2 }
+        FILENAME == "/proc/meminfo" && /^MemAvailable:/ { a = $2 }
+        FILENAME == "/proc/loadavg" { load = $1 }
+        END {
+            used = int((t - a) * 100 / t)
+            cpu = 100 - 100 * load / cpus; if (cpu < 0) cpu = 0
+            printf "%d %d\n", used, (cpu < 100 - used ? cpu : 100 - used)
+        }' /proc/meminfo /proc/loadavg
+}
+
+# The same, for HOST; nothing when it cannot be reached.
+ai_ask_free() {
+    if ai_ask_host_here "$1"; then ai_ask_free_here; return; fi
+    ai_ask_on "$1" 15 "$(declare -f ai_ask_free_here); ai_ask_free_here" 2>/dev/null
+}
+
+# The machine with the most free, as "HOST MEM_USED", from those that answer.
+ai_ask_freest() {
+    local host used score best= best_used= best_score=-1
+    while IFS= read -r host; do
+        read -r used score < <(ai_ask_free "$host") || continue
+        [ -n "$score" ] || continue
+        if [ "$score" -gt "$best_score" ]; then
+            best=$host best_used=$used best_score=$score
+        fi
+    done < <(ai_ask_hosts)
+    [ -n "$best" ] && printf '%s %s\n' "$best" "$best_used"
 }

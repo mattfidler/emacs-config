@@ -242,6 +242,14 @@ another machine is attached to and ended over ssh, the agent staying where it
 runs; one that does not answer within `ai-tmux-host-timeout` seconds is left out
 with a message.
 
+`claude-issue` and `claude-pr` place a new worktree the same way `ai-auto`
+does: an issue or pull request whose worktree is on the other machine goes
+back there, and one with no worktree anywhere goes to whichever machine has
+the most free.  On the other machine its own `ai-auto --start-here` makes the
+worktree and opens Claude in its Emacs, in the background, and the session is
+then shown here over ssh.  Only Claude is started this way, and only for
+repositories in `~/src`; `ai-gh-place-on-freest` nil keeps every start here.
+
 | key | |
 | --- | --- |
 | `RET`, `o` | show this session in this Emacs, starting a client if there is none |
@@ -545,12 +553,12 @@ is finished -- its issue closed or its pull request up, or its pull request
 closed, merged, or reviewed with nothing left to fix -- is ended each pass, to
 give its memory back; its worktree and conversation are kept.
 
-Once 70% of memory is in use (`--mem`, `AI_AUTO_MEM`), each pass pauses the
-idle agents, the one idle longest first, until there is room again.  They are
+Once 70% of a machine's memory is in use (`--mem`, `AI_AUTO_MEM`), each pass
+pauses its idle agents, the one idle longest first, until there is room again.  They are
 listed in `~/.cache/ai-auto.paused` but not resumed by `ai-auto`, since an agent
 gone still is most likely waiting on you: `claude-issue` or `claude-pr` picks the
 conversation back up when you want it, and `ai-auto --status` lists them.  Only
-if that leaves no room does a pass start nothing more.  `ai-auto --stop` ends every agent
+if that leaves no room on any machine does a pass start nothing more.  `ai-auto --stop` ends every agent
 it started, keeping their worktrees and conversations, and lists them in
 `~/.cache/ai-auto.paused`; later passes resume those first, as memory allows,
 with `claude --continue`, and drop the ones that finished meanwhile.
@@ -572,6 +580,20 @@ git and gh calls held Emacs up for seconds, and a `C-g` in that time cut the
 start off.  What fails to start -- a branch that has diverged here, say -- is
 logged to `~/.cache/ai-auto.log` and passed over for a day
 (`~/.cache/ai-auto.skip`; delete a line to try it sooner).
+
+The agents are shared between sys76 and dev1 (`AI_HOSTS`, named by
+`AI_HOST_NAMES`), and one `ai-auto`, run on either, drives both.  Each pass
+asks every machine over ssh for its worktrees and the agents in them, and
+counts them together.  A new agent goes where its worktree already is (a pull
+request's finished review agent, for its fix) or where it was paused, and
+otherwise to the machine with the most free -- of memory or processor,
+whichever it is shorter of, each agent already started there that pass
+counting against it (`AI_AUTO_START_COST`).  The start is run on that machine
+(`ai-auto --start-here`), so the worktree is made and the agent opened in its
+own Emacs; `ai-tmux-list` on either machine shows it.  Ending, pausing and
+`--stop` reach the agent wherever it is.  A machine that does not answer, or
+whose `ai-auto` is too old to (`git pull` there), is left out of the pass
+with a warning.
 
 `ai-idle` lists every agent, of any kind, whose screen has not changed for 30
 minutes (`-m`), longest first, with the worktree it is in; `-a` lists the busy
