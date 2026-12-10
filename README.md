@@ -553,7 +553,7 @@ is finished -- its issue closed or its pull request up, or its pull request
 closed, merged, or reviewed with nothing left to fix -- is ended each pass, to
 give its memory back; its worktree and conversation are kept.
 
-Once 70% of a machine's memory is in use (`--mem`, `AI_AUTO_MEM`), each pass
+Once 75% of a machine's memory is in use (`--mem`, `AI_AUTO_MEM`), each pass
 pauses its idle agents, the one idle longest first, until there is room again.  They are
 listed in `~/.cache/ai-auto.paused` but not resumed by `ai-auto`, since an agent
 gone still is most likely waiting on you: `claude-issue` or `claude-pr` picks the

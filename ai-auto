@@ -76,7 +76,7 @@
 # (git pull there).
 #
 # Nothing is started on a machine short of memory: once --mem per cent of its
-# memory is in use (70 by default), its idle agents are paused, the one idle
+# memory is in use (75 by default), its idle agents are paused, the one idle
 # longest first, until there is room again -- ended as --stop ends them,
 # and listed in AI_AUTO_PAUSED, but not resumed by ai-auto, since an agent that
 # went still is as like as not waiting on you: claude-issue or claude-pr picks
@@ -98,7 +98,7 @@
 #       --idle MIN     an agent still for MIN minutes is idle (default 30)
 #       --mem PCT      start nothing on a machine once PCT per cent of its
 #                      memory is in use
-#                      (default 70; 100 for no limit)
+#                      (default 75; 100 for no limit)
 #       --stop         end the agents ai-auto started, to resume later; start
 #                      nothing
 #       --oldest       take the oldest issues and pull requests first
@@ -149,7 +149,7 @@ FIX_ON=$(printf '%s\n' ${AI_AUTO_FIX_ON:-conflicts ci changes} | jq -R . | jq -s
 AGENT=claude
 
 idle_limit=${AI_AUTO_IDLE:-30} max_issues=3 max_prs=3 max_fixes=2 per_repo=1 oldest=0 loop=0 interval=15
-pop=0 dry=0 status=0 stop=0 mem_limit=${AI_AUTO_MEM:-70}
+pop=0 dry=0 status=0 stop=0 mem_limit=${AI_AUTO_MEM:-75}
 here=           # an internal mode: what one ai-auto asks another machine's
 here_args=()
 
