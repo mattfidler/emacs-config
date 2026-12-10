@@ -232,6 +232,16 @@ other way, which leave their sessions on the ordinary tmux server, are listed
 too, as on `default`, when their names match `ai-tmux-other-session-regexp`:
 `ferx-*` and `nlme-*` (the triage sessions among them) unless you change it.
 
+The agents are shared between machines, and the list shows every machine in
+`ai-tmux-hosts` (192.168.1.193 and 192.168.1.7 by default), the Host column
+saying which one a session runs on, by its name in `ai-tmux-host-names`
+(`sys76` and `dev1`).  The machine Emacs is on is asked directly;
+each other one over ssh, which has to log in without a password
+(`ssh-copy-id <host>` once, from each machine to the other).  A session on
+another machine is attached to and ended over ssh, the agent staying where it
+runs; one that does not answer within `ai-tmux-host-timeout` seconds is left out
+with a message.
+
 | key | |
 | --- | --- |
 | `RET`, `o` | show this session in this Emacs, starting a client if there is none |

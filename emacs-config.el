@@ -2043,14 +2043,109 @@ ATTACHED)."
   (mapcar #'cdr (sort (ai-tmux--server-sessions socket)
                       (lambda (a b) (> (car a) (car b))))))
 
+;; The agents are shared between machines: each runs its own tmux servers, and
+;; ai-tmux-list and ai-tmux-switch on either show both, reaching the others over
+;; ssh.  This file is the same on every machine, so the list names them all and
+;; each leaves itself out by its own addresses.
+
+(defcustom ai-tmux-hosts '("192.168.1.193" "192.168.1.7")
+  "The machines whose agent sessions `ai-tmux-list' and `ai-tmux-switch' show.
+
+Each is a host as given to ssh.  The one this Emacs runs on is found by
+its addresses and asked directly; every other is asked over ssh, which
+has to log in without a password (ssh-copy-id).  A machine that does not
+answer within `ai-tmux-host-timeout' seconds is left out of the list,
+with a message.  nil, or just this machine, keeps everything local."
+  :type '(repeat string)
+  :group 'tools)
+
+(defcustom ai-tmux-host-names '(("192.168.1.193" . "sys76")
+                                 ("192.168.1.7" . "dev1"))
+  "What to call the machines of `ai-tmux-hosts' in the session list.
+
+Each element is (HOST . NAME).  A machine with no name here is shown by
+its host."
+  :type '(alist :key-type string :value-type string)
+  :group 'tools)
+
+(defun ai-tmux--host-name (host)
+  "What to call HOST, or this machine when HOST is nil."
+  (let ((host (or host (seq-find #'ai-tmux--local-host-p ai-tmux-hosts))))
+    (or (cdr (assoc host ai-tmux-host-names)) host (system-name))))
+
+(defcustom ai-tmux-host-timeout 3
+  "Seconds to wait for another machine in `ai-tmux-hosts' to answer."
+  :type 'integer
+  :group 'tools)
+
+(defun ai-tmux--local-host-p (host)
+  "Whether HOST, as listed in `ai-tmux-hosts', is the machine Emacs runs on."
+  (or (member host '("localhost" "127.0.0.1"))
+      (string-equal-ignore-case host (system-name))
+      (seq-some (lambda (interface)
+                  (equal host (format-network-address (cdr interface) t)))
+                (network-interface-list))))
+
+(defun ai-tmux--remote-hosts ()
+  "The machines of `ai-tmux-hosts' other than this one."
+  (seq-remove #'ai-tmux--local-host-p ai-tmux-hosts))
+
+(defun ai-tmux--ssh-args (host)
+  "The ssh arguments that reach HOST without asking anything."
+  (list "-o" "BatchMode=yes"
+        "-o" (format "ConnectTimeout=%d" ai-tmux-host-timeout)
+        host))
+
+(defun ai-tmux--ssh (host destination command)
+  "Run COMMAND on HOST over ssh, output to DESTINATION; return its status.
+
+ConnectTimeout bounds only the connecting, so the whole call is bounded
+too: a machine that answers and then hangs gives up after twice
+`ai-tmux-host-timeout', rather than holding up Emacs."
+  (apply #'call-process "timeout" nil destination nil
+         (number-to-string (* 2 ai-tmux-host-timeout)) "ssh"
+         (append (ai-tmux--ssh-args host) (list command))))
+
+(defun ai-tmux--host-sessions (host)
+  "Every agent's sessions on the other machine HOST, in no particular order.
+
+Each element is (ACTIVITY AGENT NAME DIRECTORY ATTACHED), as
+`ai-tmux--all-sessions' builds them here, the default server's narrowed
+by `ai-tmux-other-session-regexp'.  One ssh call asks every server; a
+machine that cannot be reached gives none."
+  (let* ((sockets (append (mapcar #'car ai-tmux-agents) '("default")))
+         (script
+          (concat "for s in " (mapconcat #'shell-quote-argument sockets " ")
+                  "; do tmux -L \"$s\" ls -F \"$s\t#{session_name}\t"
+                  "#{session_path}\t#{session_attached}\t#{session_activity}\""
+                  " 2>/dev/null; done; exit 0"))
+         lines)
+    (with-temp-buffer
+      (if (eq 0 (ai-tmux--ssh host (list t nil) script))
+          (setq lines (split-string (buffer-string) "\n" t))
+        (message "ai-tmux: %s did not answer; its sessions are not listed" host)))
+    (delq nil
+          (mapcar (lambda (line)
+                    (pcase (split-string line "\t")
+                      (`(,agent ,name ,dir ,attached ,activity)
+                       (and (or (not (equal agent "default"))
+                                (and ai-tmux-other-session-regexp
+                                     (string-match-p ai-tmux-other-session-regexp
+                                                     name)))
+                            (list (string-to-number activity) agent name dir
+                                  (not (equal attached "0")))))))
+                  lines))))
+
 (defun ai-tmux--all-sessions ()
   "Return every agent's background sessions, most recently used first.
 
-Each element is (AGENT NAME DIRECTORY ATTACHED), with AGENT the tmux
+Each element is (AGENT NAME DIRECTORY ATTACHED HOST), with AGENT the tmux
 server the session lives on -- one list across every agent in
 `ai-tmux-agents', so a session can be picked without first having to
 remember which agent left it.  The sessions of the default tmux server
-that `ai-tmux-other-session-regexp' matches come in as on \"default\"."
+that `ai-tmux-other-session-regexp' matches come in as on \"default\".
+HOST is nil for a session on this machine, and otherwise the machine of
+`ai-tmux-hosts' it runs on."
   (mapcar #'cdr
           (sort (append
                  (mapcan (lambda (agent)
@@ -2061,8 +2156,47 @@ that `ai-tmux-other-session-regexp' matches come in as on \"default\"."
                          ai-tmux-agents)
                  (mapcar (lambda (session)
                            (cons (car session) (cons "default" (cdr session))))
-                         (ai-tmux--other-sessions)))
+                         (ai-tmux--other-sessions))
+                 (mapcan (lambda (host)
+                           (mapcar (lambda (session)
+                                     (append session (list host)))
+                                   (ai-tmux--host-sessions host)))
+                         (ai-tmux--remote-hosts)))
                 (lambda (a b) (> (car a) (car b))))))
+
+(defun ai-tmux--attach-remote (session)
+  "Show SESSION, (AGENT NAME DIRECTORY ATTACHED HOST), here over ssh.
+
+The agent stays on HOST; this is a client of its tmux server, in an eat
+buffer of its own, and killing the buffer only detaches.  A buffer of
+this Emacs already showing it is popped to rather than attaching a
+second client."
+  (require 'eat)
+  (pcase-let* ((`(,agent ,name ,_dir ,_attached ,host) session)
+               (bufname (format "*%s@%s: %s*" agent (ai-tmux--host-name host) name))
+               (live (get-buffer bufname)))
+    (if (and live (get-buffer-process live))
+        (pop-to-buffer live)
+      (let* ((process-adaptive-read-buffering nil)
+             ;; ssh does not pass TERMINFO on, and the other machine may not
+             ;; know eat's terminal; fall back to one it does.
+             (terminfo eat-term-terminfo-directory)
+             (command
+              (concat (and terminfo
+                           (concat "TERMINFO=" (shell-quote-argument terminfo)
+                                   " && export TERMINFO; "))
+                      "infocmp >/dev/null 2>&1 || TERM=xterm-256color; "
+                      "export TERM; exec tmux -L " (shell-quote-argument agent)
+                      " attach-session -t " (shell-quote-argument (concat "=" name))))
+             (buffer (apply #'eat-make (string-trim bufname "\\*" "\\*")
+                            "ssh" nil
+                            (append (list "-t") (ai-tmux--ssh-args host)
+                                    (list command)))))
+        (with-current-buffer buffer
+          (setq-local eat-enable-directory-tracking nil)
+          (setq-local eat-enable-shell-prompt-annotation nil)
+          (setq-local eat-term-scrollback-size nil))
+        (pop-to-buffer buffer)))))
 
 (defun ai-tmux--read-session (socket prompt)
   "Read a background agent session on SOCKET with PROMPT.
@@ -2089,26 +2223,41 @@ directory the session was started in."
               (complete-with-action action sessions string pred)))))
     (assoc (completing-read prompt table nil t) sessions)))
 
-(defun ai-tmux--kill (socket session)
+(defun ai-tmux--kill (socket session &optional host)
   "End the background agent SESSION on SOCKET.
 
 Killing an agent's buffer only detaches from tmux -- the agent keeps
-running so it can be re-attached.  This actually stops it."
+running so it can be re-attached.  This actually stops it.  HOST is the
+other machine of `ai-tmux-hosts' it runs on, or nil for this one."
   (let ((name (if (consp session) (car session) session)))
-    (call-process "tmux" nil nil nil "-L" socket "kill-session" "-t" name)
-    (message "Ended %s session %s" socket name)))
+    (if (not host)
+        (progn
+          (call-process "tmux" nil nil nil "-L" socket "kill-session" "-t" name)
+          (message "Ended %s session %s" socket name))
+      (if (eq 0 (ai-tmux--ssh host nil
+                              (mapconcat #'shell-quote-argument
+                                         (list "tmux" "-L" socket "kill-session"
+                                               "-t" (concat "=" name))
+                                         " ")))
+          (message "Ended %s session %s on %s" socket name
+                   (ai-tmux--host-name host))
+        (message "Could not end %s session %s on %s" socket name
+                 (ai-tmux--host-name host))))))
 
 (defun ai-tmux--attach (session)
-  "Show the agent SESSION, (AGENT NAME DIRECTORY ATTACHED), in this Emacs.
+  "Show the agent SESSION, (AGENT NAME DIRECTORY ATTACHED HOST), in this Emacs.
 
 Hands it to the attach function `ai-tmux-agents' names for that agent,
-which starts a client for the session when this Emacs has none."
-  (pcase-let* ((`(,agent ,name ,dir ,attached) session)
+which starts a client for the session when this Emacs has none.  A
+session on another machine, with a HOST, is attached to over ssh."
+  (pcase-let* ((`(,agent ,name ,dir ,attached ,host) session)
                (attach (if (equal agent "default")
                            #'ai-tmux--attach-other
                          (cdr (assoc agent ai-tmux-agents)))))
-    (unless attach (user-error "No way to attach to a %s session" agent))
-    (funcall attach (list name dir attached))))
+    (cond
+     (host (ai-tmux--attach-remote session))
+     ((not attach) (user-error "No way to attach to a %s session" agent))
+     (t (funcall attach (list name dir attached))))))
 
 (defun ai-tmux--session-for-directory (socket directory)
   "The session on SOCKET that was started in DIRECTORY, if there is one.
@@ -2149,9 +2298,10 @@ rather than cached, so reverting it shows what is running now.")
 (defun ai-tmux-list--entries ()
   "Rows for `tabulated-list-entries', most recently used session first."
   (mapcar (lambda (session)
-            (pcase-let ((`(,agent ,name ,dir ,attached) session))
+            (pcase-let ((`(,agent ,name ,dir ,attached ,host) session))
               (list session
-                    (vector agent
+                    (vector (ai-tmux--host-name host)
+                            agent
                             name
                             (if attached "attached" "")
                             (if dir (abbreviate-file-name dir) "")))))
@@ -2166,7 +2316,8 @@ rather than cached, so reverting it shows what is running now.")
 
 \\{ai-tmux-list-mode-map}"
   (setq tabulated-list-format
-        [("Agent" 12 t) ("Session" 38 t) ("" 9 t) ("Directory" 0 t)])
+        [("Host" 14 t) ("Agent" 12 t) ("Session" 38 t) ("" 9 t)
+         ("Directory" 0 t)])
   ;; Leave the sort key unset: `ai-tmux--all-sessions' hands them over most
   ;; recently used first, which is the order worth having by default.  The
   ;; column headers still sort when clicked.
@@ -2219,9 +2370,10 @@ rather than cached, so reverting it shows what is running now.")
 
 Killing an agent's buffer only detaches from tmux; this stops the agent."
   (interactive)
-  (pcase-let ((`(,agent ,name ,_dir ,_attached) (ai-tmux-list--session)))
-    (when (yes-or-no-p (format "End %s session %s? " agent name))
-      (ai-tmux--kill agent name)
+  (pcase-let ((`(,agent ,name ,_dir ,_attached ,host) (ai-tmux-list--session)))
+    (when (yes-or-no-p (format "End %s session %s%s? " agent name
+                               (if host (concat " on " (ai-tmux--host-name host)) "")))
+      (ai-tmux--kill agent name host)
       (revert-buffer))))
 
 (defun ai-tmux-list-execute ()
@@ -2231,7 +2383,7 @@ Killing an agent's buffer only detaches from tmux; this stops the agent."
     (when (yes-or-no-p (format "End %d marked session%s? " (length marked)
                                (if (cdr marked) "s" "")))
       (dolist (session marked)
-        (ai-tmux--kill (nth 0 session) (nth 1 session)))
+        (ai-tmux--kill (nth 0 session) (nth 1 session) (nth 4 session)))
       (revert-buffer))))
 
 (defun ai-idle--minutes ()
@@ -2341,7 +2493,9 @@ worktree has been removed is ended first.
 Every session on every agent's tmux server, most recently used first --
 including ones started from another Emacs, another machine's ssh
 connection, or a plain terminal -- with the directory it was started in
-and whether something is already viewing it.
+and whether something is already viewing it.  The sessions of the other
+machines in `ai-tmux-hosts' are listed too, by host, and are attached to
+and ended over ssh, the agent staying where it runs.
 
 \\<ai-tmux-list-mode-map>\\[ai-tmux-list-attach] shows the one at point in
 this Emacs, \\[ai-tmux-list-kill] ends it, \\[ai-tmux-list-mark-kill] and
@@ -2361,13 +2515,18 @@ list from tmux."
 `ai-tmux-list' is the same set of sessions as a buffer to look through;
 this is the one-line version for when the name is already known.
 Candidates are named agent/session, since two agents working in the same
-directory derive the same session name."
+directory derive the same session name; one on another machine of
+`ai-tmux-hosts' is host:agent/session."
   (interactive
    (list
     (let* ((sessions (or (ai-tmux--all-sessions)
                          (user-error "No background agent sessions")))
            (candidates (mapcar (lambda (session)
-                                 (cons (format "%s/%s" (nth 0 session) (nth 1 session))
+                                 (cons (format "%s%s/%s"
+                                               (if (nth 4 session)
+                                                   (concat (ai-tmux--host-name (nth 4 session)) ":")
+                                                 "")
+                                               (nth 0 session) (nth 1 session))
                                        session))
                                sessions))
            (width (apply #'max (mapcar (lambda (c) (length (car c))) candidates)))
