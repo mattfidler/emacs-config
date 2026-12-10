@@ -3279,10 +3279,36 @@ Named as `ai-gh--existing' names them -- ~/src/<repo>-<KIND><N> or
               (> (buffer-size) 0))))
      (ai-tmux--remote-hosts))))
 
+(defun ai-gh--branch-checked-out-p (number root)
+  "Whether pull request NUMBER's branch is checked out in a worktree of ROOT.
+
+Of ROOT here, or of the same repository on another machine of
+`ai-tmux-hosts': an issue agent's stack, say.  A second agent should not
+be set to work on it from another machine."
+  (let* ((default-directory (file-name-as-directory root))
+         (branch (string-trim
+                  (shell-command-to-string
+                   (format "gh pr view %s --json headRefName --jq .headRefName 2>/dev/null"
+                           number))))
+         (line (concat "branch refs/heads/" branch)))
+    (and (not (string-empty-p branch))
+         (or (member line (process-lines-ignore-status
+                           "git" "worktree" "list" "--porcelain"))
+             (seq-some
+              (lambda (host)
+                (eq 0 (ai-tmux--ssh
+                       host nil
+                       (format "git -C ~/src/%s worktree list --porcelain | grep -qxF -- %s"
+                               (shell-quote-argument (file-name-nondirectory root))
+                               (shell-quote-argument line)))))
+              (ai-tmux--remote-hosts))))))
+
 (defun ai-gh--place (agent kind number)
   "The other machine to start AGENT on KIND NUMBER on, or nil for this one.
 
-See `ai-gh-place-on-freest'."
+See `ai-gh-place-on-freest'.  A pull request whose branch is already
+checked out somewhere stays here, as does anything when the machines
+cannot be asked which has the most free."
   (let* ((root (directory-file-name (ai-pr--root)))
          (repo (file-name-nondirectory root)))
     (and ai-gh-place-on-freest
@@ -3291,9 +3317,12 @@ See `ai-gh-place-on-freest'."
          (equal (file-name-directory root)
                 (file-name-as-directory (expand-file-name "~/src")))
          (not (ai-gh--existing kind number root))
+         (not (and (equal kind "pr") (ai-gh--branch-checked-out-p number root)))
          (let ((host (or (ai-gh--remote-worktree-host repo kind number)
                          (car (split-string
-                               (or (car (ai-ask--call "ai_ask_freest")) ""))))))
+                               (or (car (ignore-errors
+                                          (ai-ask--call "ai_ask_freest")))
+                                   ""))))))
            (and host (not (ai-tmux--local-host-p host)) host)))))
 
 (defun ai-gh--start-remote (host kind number text)
@@ -3309,6 +3338,9 @@ session is shown here, over ssh, once it is up."
          (command
           (concat "export PATH=$HOME/.local/bin:$PATH; "
                   (if text (concat "AI_AUTO_TEXT=" (shell-quote-argument text) " ") "")
+                  ;; Whether to start on an issue someone else has claimed
+                  ;; was asked here, and answered yes, or there were none.
+                  (if (equal kind "issue") "AI_AUTO_CLAIMS_ASKED=1 " "")
                   "ai-auto --start-here "
                   (mapconcat #'shell-quote-argument
                              (list repo kind (format "%s" number) "") " "))))
@@ -3346,6 +3378,12 @@ An edit cleared to nothing means the default, not a bare return."
       text
     (funcall default number)))
 
+(defvar ai-issue--claims-asked nil
+  "Non-nil when whether to start on a claimed issue has been asked already.
+
+Bound by ai-auto --start-here for a `claude-issue' this Emacs is running
+for another machine's, where the question was put and answered.")
+
 (defun ai-issue--start (agent start issue &optional text)
   "Set AGENT to work on fixing ISSUE, in a worktree of its own.
 
@@ -3356,7 +3394,8 @@ See `ai-gh--start'."
   (let ((number (ai-gh--number "an issue" issue)))
     ;; Before starting anew, make sure no one else already has: a second fix
     ;; of the same issue is wasted on both.
-    (unless (file-exists-p (ai-gh--worktree-name "issue" number))
+    (unless (or ai-issue--claims-asked
+                (file-exists-p (ai-gh--worktree-name "issue" number)))
       (let ((claims (ai-issue--claims number)))
         (when (and claims
                    (not (yes-or-no-p

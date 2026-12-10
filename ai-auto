@@ -72,7 +72,8 @@
 # ai-auto runs the start there (--start-here), so the worktree is made and the
 # agent opened in that machine's Emacs.  Ending, pausing and --stop reach the
 # agent on whichever machine it is.  A machine that does not answer is left
-# out of the pass, with a warning; its ai-auto has to be as new as this one
+# out, with a warning, and nothing new is started that pass, since it may have
+# an agent on any of the candidates; its ai-auto has to be as new as this one
 # (git pull there).
 #
 # Nothing is started on a machine short of memory: once --mem per cent of its
@@ -175,8 +176,8 @@ while [ $# -gt 0 ]; do
         --status)     status=1 dry=1 ;;
         # Internal: what an ai-auto on one machine asks of the others.
         --worktrees)  here=worktrees here_args=("${2:?}"); shift ;;
-        --start-here) here=start here_args=("${2:?}" "${3:?}" "${4:?}" "${5-}")
-                      shift 3; [ $# -gt 1 ] && shift ;;
+        --start-here) here=start here_args=("${2:?}" "${3:?}" "${4:?}" "${5?}")
+                      shift 4 ;;
         -h|--help)    sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
         *)            die "unknown option $1 (see --help)" ;;
     esac
@@ -340,7 +341,9 @@ here_worktrees() {
             if grep -qxF -- "$(ai_ask_session "$dir")" <<<"$sessions"; then
                 run=1 idle=$(idle_for "$dir")
             fi
-            printf '%s\t%s\t%s\t%s\t%s\n' "$dir" "$branch" \
+            # A detached worktree has no branch: "-", since read with a tab
+            # for IFS runs two tabs together and would shift every field after.
+            printf '%s\t%s\t%s\t%s\t%s\n' "$dir" "${branch:--}" \
                    "$([ -d "$dir" ] && echo 1 || echo 0)" "$run" "$idle"
         done
     # A worktree part way through a rebase is listed as detached, yet still
@@ -354,8 +357,8 @@ here_worktrees() {
 
 # Ask every machine for its worktrees of REPO, into worktrees[REPO] as lines
 # of host, then here_worktrees' fields.  A machine that does not answer is
-# noted in down_hosts and left out: nothing is started on it, and what it has
-# at work is not known.
+# noted in down_hosts: what it has at work is not known, so its paused agents
+# are kept as they are and nothing new is started this pass, anywhere.
 survey_hosts() {
     local repo=$1 host out
     worktrees[$repo]=
@@ -365,7 +368,7 @@ survey_hosts() {
             out=$(here_worktrees "$repo")
         elif ! out=$(ai_ask_on "$host" 120 "ai-auto --worktrees $(printf '%q' "$repo")" 2>/dev/null); then
             say "$(host_name "$host") did not answer, or its ai-auto has no --worktrees" \
-                "(git pull there); nothing is started on it this pass" >&2
+                "(git pull there)" >&2
             down_hosts+=("$host")
             continue
         fi
@@ -423,7 +426,8 @@ host_mem() {
 # ai_ask_free_here).  An agent takes a while to grow to its full size, so each
 # one started on a machine this pass counts against it AI_AUTO_START_COST
 # points (5), or a pass would put every one on the same machine.  Fails when
-# the machine cannot be reached.
+# the machine cannot be reached, and with status 3 when the machine with the
+# most free is over --mem -- every one is, that is.
 place() {
     local repo=$1 kind=$2 n=$3 hw host used
     [ "$kind" = fix ] && kind=pr
@@ -432,16 +436,22 @@ place() {
     elif [ -n "${paused_host[$repo#$2#$n]-}" ]; then
         host=${paused_host[$repo#$2#$n]}
     else
-        local h u score best_score=-1
+        # Only a machine with memory to spare is a choice.  Status 3 when
+        # none has: the pass is full.
+        local h u score best_score= answered=0
         while IFS= read -r h; do
             [[ " ${down_hosts[*]} " == *" $h "* ]] && continue
             read -r u score < <(ai_ask_free "$h") && [ -n "$score" ] || continue
+            answered=1
+            [ "$u" -lt "$mem_limit" ] || continue
             score=$(( score - ${started_on[$h]:-0} * ${AI_AUTO_START_COST:-5} ))
-            [ "$score" -gt "$best_score" ] && host=$h used=$u best_score=$score
+            if [ -z "$best_score" ] || [ "$score" -gt "$best_score" ]; then
+                host=$h used=$u best_score=$score
+            fi
         done < <(ai_ask_hosts)
-        [ -n "${host-}" ] || return 1
-        printf '%s %s\n' "$host" "$used"
-        return 0
+        [ -n "${host-}" ] && { printf '%s %s\n' "$host" "$used"; return 0; }
+        [ "$answered" = 1 ] && return 3
+        return 1
     fi
     [[ " ${down_hosts[*]} " == *" $host "* ]] && return 1
     used=$(host_mem "$host") || return 1
@@ -550,6 +560,12 @@ survey_repo() {
     while read -r -u 3 kind n dir flag phost; do
         if wt_running "$repo" "$dir"; then unpause "$repo" "$kind" "$n"; continue; fi
         [ -n "$phost" ] && paused_host[$repo#$kind#$n]=$phost
+        # On a machine that did not answer: nothing can be told about it, so
+        # it is kept as it is, and kept off the lists below.
+        if [ -n "$phost" ] && [[ " ${down_hosts[*]} " == *" $phost "* ]]; then
+            held[$repo]+="$kind $n"$'\n'
+            continue
+        fi
         # Paused for being idle: kept off every list below until you pick it
         # back up yourself, or its work is finished.
         if [ "$flag" = idle ]; then
@@ -855,8 +871,11 @@ start_here() {
     # yes-or-no-p answers no: nothing should ask, and no one is there to answer.
     # The machine is already chosen, so claude-issue and claude-pr are not to
     # choose it again (ai-gh-place-on-freest).
+    # AI_AUTO_CLAIMS_ASKED: claude-issue on another machine has already asked
+    # whether to start on an issue someone else has claimed, and been told to.
     elisp="(let ((default-directory $(el_str "$root/"))
-                 (ai-gh-place-on-freest nil))
+                 (ai-gh-place-on-freest nil)
+                 (ai-issue--claims-asked $( [ -n "${AI_AUTO_CLAIMS_ASKED-}" ] && echo t || echo nil )))
               (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) nil))
                         ((symbol-function 'y-or-n-p) (lambda (&rest _) nil)))
                 ($( [ "$pop" = 1 ] && echo progn || echo save-window-excursion )
@@ -882,10 +901,15 @@ start() {
     local repo=$1 kind=$2 number=$3 fn host used why= out status
     case $kind in issue) fn=claude-issue ;; pr) fn=claude-pr ;; fix) fn=claude-fix ;; esac
     [ "$kind" = fix ] && why=${fix_why[$repo#$number]-}
-    if ! read -r host used < <(place "$repo" "$kind" "$number") || [ -z "${used-}" ]; then
-        say "cannot start $fn $repo#$number: its machine did not answer"
-        return 1
-    fi
+    local where
+    where=$(place "$repo" "$kind" "$number")
+    case $? in
+        0) read -r host used <<<"$where" ;;
+        3) say "no machine has memory to spare (--mem $mem_limit%): not starting $fn $repo#$number"
+           return 3 ;;
+        *) say "cannot start $fn $repo#$number: its machine did not answer"
+           return 1 ;;
+    esac
     if [ "$used" -ge "$mem_limit" ]; then
         say "memory ${used}% in use on $(host_name "$host"), at or over $mem_limit%: not starting $fn $repo#$number"
         return 3
@@ -895,12 +919,20 @@ start() {
         say "would start: $fn $repo#$number on $(host_name "$host") (memory ${used}%)"
         return 0
     fi
+    # Only the last line is the worktree, or why not: whatever else a login
+    # on the other machine prints is not to go in the log.
     if ai_ask_host_here "$host"; then
         out=$(start_here "$repo" "$kind" "$number" "$why")
     else
-        out=$(ai_ask_on "$host" 700 "ai-auto --start-here $(printf '%q ' "$repo" "$kind" "$number" "$why")" 2>&1)
+        out=$(ai_ask_on "$host" 700 "ai-auto --start-here $(printf '%q ' "$repo" "$kind" "$number" "$why")" 2>/dev/null)
     fi
     status=$?
+    out=$(tail -n1 <<<"$out")
+    if [ "$status" = 124 ]; then
+        note "started $fn $repo#$number on $host"
+        say "  (it was still starting after 700s; see ai-tmux-list on $(host_name "$host"))"
+        return 0
+    fi
     if [ "$status" = 0 ]; then
         note "started $fn $repo#$number in $out on $host"
         [ "$kind" = fix ] &&
@@ -1006,6 +1038,12 @@ pass() {
     fi
     end_finished
     make_room
+    # A machine that did not answer may have an agent on any of the
+    # candidates: starting nothing beats starting the same work twice.
+    if [ ${#down_hosts[@]} -gt 0 ]; then
+        say "starting nothing this pass: $(for h in "${down_hosts[@]}"; do host_name "$h"; printf ' '; done)did not answer"
+        return
+    fi
     # Nearest the end of the line first: fixing what is reviewed, then
     # reviewing, and only then opening more pull requests from issues.
     fill fix "$max_fixes" cand_fixes busy_fixes

@@ -592,8 +592,9 @@ counting against it (`AI_AUTO_START_COST`).  The start is run on that machine
 (`ai-auto --start-here`), so the worktree is made and the agent opened in its
 own Emacs; `ai-tmux-list` on either machine shows it.  Ending, pausing and
 `--stop` reach the agent wherever it is.  A machine that does not answer, or
-whose `ai-auto` is too old to (`git pull` there), is left out of the pass
-with a warning.
+whose `ai-auto` is too old to (`git pull` there), is left out with a warning,
+its paused agents kept as they are, and nothing new is started that pass:
+it may have an agent on any of the candidates.
 
 `ai-idle` lists every agent, of any kind, whose screen has not changed for 30
 minutes (`-m`), longest first, with the worktree it is in; `-a` lists the busy
