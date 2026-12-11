@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# ai-sessions -- keep a cache of every machine's agent tmux sessions, so they
+# can be listed at once, with no ssh to wait on.
+#
+# Each machine of AI_HOSTS writes its own sessions -- every agent's tmux
+# server's, and the default server's -- to ~/.cache/ai-tmux/sessions/<HOST>.tsv,
+# HOST being which of AI_HOSTS it is, and copies that file to the same place
+# on the other machines.  The agents' tmux servers do it themselves whenever
+# a session is created, closed or renamed (the hooks in ai-tmux.conf), so the
+# cache follows the sessions as they come and go; Emacs asks for it again
+# whenever it lists them, which catches what no hook saw (a server that
+# exited with its last session, the default server, which has no hooks).  Each
+# update sends the copy again, changed or not, so a machine that could not be
+# reached is sent it the next time; and one that cannot be is marked down
+# here, its sessions left out of the list until it answers again.
+#
+# Lines of the cache are "AGENT<TAB>SESSION<TAB>DIRECTORY", AGENT being the
+# tmux server (claude, antigravity, ..., or default).
+#
+# Usage: ai-sessions            print every machine's cached sessions, as
+#                               "HOST<TAB>AGENT<TAB>SESSION<TAB>DIRECTORY"
+#        ai-sessions --update   rewrite this machine's, and send it on
+#
+# Environment:
+#   AI_HOSTS, AI_HOST_NAMES  the machines; see ai-ask
+
+set -uo pipefail
+
+ask=$(command -v ai-ask) || ask=$(dirname -- "$(readlink -f -- "$0")")/ai-ask
+# shellcheck source=ai-ask
+. "$ask" || { printf 'ai-sessions: ai-ask is not installed\n' >&2; exit 1; }
+
+dir=${XDG_CACHE_HOME:-$HOME/.cache}/ai-tmux/sessions
+mkdir -p "$dir"
+
+case ${1-} in
+    -h|--help) sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
+    '')
+        # Only the machines of AI_HOSTS, and not one last found down.
+        while IFS= read -r host; do
+            file=$dir/$host.tsv
+            [ -f "$file" ] && [ ! -e "$dir/.down-$host" ] || continue
+            sed "s/^/$host\t/" "$file"
+        done < <(ai_ask_hosts)
+        exit 0
+        ;;
+    --update) ;;
+    *) printf 'ai-sessions: unknown argument %s\n' "$1" >&2; exit 2 ;;
+esac
+
+here=
+while IFS= read -r host; do
+    ai_ask_host_here "$host" && { here=$host; break; }
+done < <(ai_ask_hosts)
+[ -n "$here" ] || here=$(hostname)
+
+# One at a time: a burst of sessions ending runs this once each.  Reading
+# tmux and writing the file is quick; the sending is locked apart, so a slow
+# or unreachable machine holds up only the next send, which sends the newest.
+exec 9>"$dir/.lock"
+flock -w 10 9 || exit 1
+
+new=$(for agent in claude antigravity copilot opencode kilo codex default; do
+          tmux -L "$agent" ls -F "$agent	#{session_name}	#{session_path}" 2>/dev/null
+      done)
+file=$dir/$here.tsv
+if [ ! -f "$file" ] || [ "$new" != "$(cat "$file")" ]; then
+    printf '%s\n' "$new" | sed '/^$/d' >"$file.tmp" && mv -f "$file.tmp" "$file"
+fi
+exec 9>&-
+
+exec 8>"$dir/.send-lock"
+flock -w 60 8 || exit 1
+
+# Send it to each other machine, marking down the ones that do not answer.
+while IFS= read -r host; do
+    [ "$host" = "$here" ] && continue
+    ai_ask_host_here "$host" && continue
+    remote='d=${XDG_CACHE_HOME:-$HOME/.cache}/ai-tmux/sessions; mkdir -p "$d" &&
+            cat >"$d/'"$here"'.tsv.tmp" && mv -f "$d/'"$here"'.tsv.tmp" "$d/'"$here"'.tsv"'
+    if timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" "$remote" <"$file"; then
+        rm -f "$dir/.down-$host"
+    else
+        : >"$dir/.down-$host"
+    fi
+done < <(ai_ask_hosts)
+exit 0

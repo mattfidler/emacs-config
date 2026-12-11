@@ -149,6 +149,7 @@ and `ai-idle`, look after the agents once they are running.
 | `ai-auto` | `~/.local/bin/ai-auto` | keeps up to two claude agents fixing reviewed pull requests, three reviewing pull requests and three fixing issues in each of nlmixr2est, rxode2 and rxode2lincmt, starting new ones in Emacs as others finish, ending finished ones and pausing idle ones when memory is short |
 | `claude-review` | `~/.local/bin/claude-review` | starts claude reviewing the unclaimed pull requests of rxode2 and nlmixr2est, each on the machine with the most free |
 | `claude-resume` | `~/.local/bin/claude-resume` | picks back up the issues whose agent was ended before it opened a pull request, on the machine their work is on |
+| `ai-sessions` | `~/.local/bin/ai-sessions` | keeps the cache of every machine's agent sessions that `C-x b` lists, rewritten by tmux hooks as sessions come and go |
 | `ai-idle` | `~/.local/bin/ai-idle` | lists the agents whose screens have gone still -- finished, or waiting on you -- longest idle first |
 
 They are linked into `~/.local/bin`, not copied, so they stay in step with
@@ -282,6 +283,18 @@ sees every machine's worktrees and agents itself, does not ask again.
 when the name is already known; candidates there are named
 `machine:agent/session` (`sys76:claude/...`), since two agents working in the
 same directory derive the same session name, and the machine says where it runs.
+
+`C-x b` (`ergoemacs-switch-to-buffer`, now `ai-switch-to-buffer`) offers the
+same sessions after the buffers, every machine's, so one with no buffer here
+yet is a switch away like any other; picking one shows it as `C-c a j` does.
+So as not to wait on ssh each time, they come from a cache, `ai-sessions`: each
+machine writes its sessions to `~/.cache/ai-tmux/sessions/<host>.tsv` and
+copies that file to the other machines, and the agents' tmux servers rewrite it
+whenever a session is created, closed or renamed (hooks in `ai-tmux.conf`).
+`C-x b` also has it rewritten, in the background, for next time, which catches
+what no hook saw.  A machine that was down when it changed is sent it the next
+time.  Servers started before the hooks were in `ai-tmux.conf` take them with
+`tmux -L claude source-file ~/.config/ai-tmux.conf`.
 
 ### Commands
 

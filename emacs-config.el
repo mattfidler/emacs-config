@@ -2635,6 +2635,109 @@ machine of `ai-tmux-hosts' it runs on, this one included: host:agent/session."
       (cdr (assoc choice candidates)))))
   (ai-tmux--attach session))
 
+;; `ergoemacs-switch-to-buffer' -- C-x b, as the layout has it -- lists the
+;; agents' tmux sessions after the buffers, every machine's, so a session with
+;; no buffer here yet is as near as one that has.  Asking each machine over ssh
+;; would hold up every switch; they come instead from ai-sessions' cache, which
+;; the agents' tmux servers keep up themselves, on each machine, as sessions
+;; come and go, and send on to the others.
+
+(defun ai-sessions--cached ()
+  "Every machine's agent sessions, as ai-sessions has them cached.
+
+Each element is (AGENT NAME DIRECTORY ATTACHED HOST), as
+`ai-tmux--all-sessions' gives them, HOST nil for this machine; ATTACHED
+is not cached, and is nil.  The default tmux server's are narrowed by
+`ai-tmux-other-session-regexp'.  The cache is then brought up to date
+in the background, for next time: a session can end with no hook seeing
+it, as when a server exits with its last."
+  (let ((program (executable-find "ai-sessions"))
+        ;; Not a remote buffer's directory: these run here.
+        (default-directory (expand-file-name "~/")))
+    (when program
+      (let ((process-environment (cons "TMUX" process-environment)))
+        (ignore-errors
+          (make-process :name "ai-sessions-update" :buffer nil
+                        :command (list program "--update")
+                        :noquery t :connection-type 'pipe)))
+      (with-temp-buffer
+        (ignore-errors (call-process program nil (list t nil) nil))
+        (delq nil
+              (mapcar (lambda (line)
+                        (pcase (split-string line "\t")
+                          (`(,host ,agent ,name ,dir)
+                           (and (or (not (equal agent "default"))
+                                    (and ai-tmux-other-session-regexp
+                                         (string-match-p ai-tmux-other-session-regexp
+                                                         name)))
+                                (list agent name dir nil
+                                      (unless (ai-tmux--local-host-p host)
+                                        host))))))
+                      (split-string (buffer-string) "\n" t)))))))
+
+(defun ai-switch-to-buffer ()
+  "Switch to a buffer, or to any machine's agent tmux session.
+
+The buffers come first, as `switch-to-buffer' offers them, and then
+every agent's session on every machine of `ai-tmux-hosts', named
+host:agent/session as `ai-tmux-switch' names them and annotated with
+their directory; see `ai-sessions--cached'.  A machine last found down
+is left out.  A session is shown here as `ai-tmux-switch' shows it --
+over ssh when it is on another machine.  A name that is neither makes a
+buffer of that name, as `switch-to-buffer' does, confirmed as
+`confirm-nonexistent-file-or-buffer' says."
+  (interactive)
+  (let* ((default (buffer-name (other-buffer (current-buffer))))
+         (buffers (mapcar (lambda (name)
+                            (propertize name 'multi-category (cons 'buffer name)))
+                          (cons default
+                                (delete default
+                                        (delq nil
+                                              (mapcar (lambda (buffer)
+                                                        (let ((name (buffer-name buffer)))
+                                                          (and (not (string-prefix-p " " name))
+                                                               (not (eq buffer (current-buffer)))
+                                                               name)))
+                                                      (buffer-list)))))))
+         (sessions (mapcar (lambda (session)
+                             (let ((name (format "%s:%s/%s"
+                                                 (ai-tmux--host-name (nth 4 session))
+                                                 (nth 0 session) (nth 1 session))))
+                               (cons (propertize name 'multi-category
+                                                 (cons 'ai-tmux-session name))
+                                     session)))
+                           (ignore-errors (ai-sessions--cached))))
+         (candidates (append buffers (mapcar #'car sessions)))
+         (table
+          (lambda (string pred action)
+            (if (eq action 'metadata)
+                `(metadata
+                  ;; Each candidate says which it is, buffer or session, so
+                  ;; marginalia and embark treat the buffers as buffers.
+                  (category . multi-category)
+                  (display-sort-function . identity)
+                  (cycle-sort-function . identity)
+                  (annotation-function
+                   . ,(lambda (cand)
+                        (let ((session (cdr (assoc cand sessions))))
+                          (and session
+                               (concat "  " (propertize (or (nth 2 session) "")
+                                                        'face 'completions-annotations)))))))
+              (complete-with-action action candidates string pred))))
+         (completion-ignore-case read-buffer-completion-ignore-case)
+         (choice (completing-read (format-prompt "Switch to buffer or session" default)
+                                  table nil
+                                  (and (confirm-nonexistent-file-or-buffer) 'confirm)
+                                  nil 'buffer-name-history default))
+         (session (cdr (assoc choice sessions))))
+    (cond
+     ((get-buffer choice) (switch-to-buffer choice))
+     (session (ai-tmux--attach session))
+     (t (switch-to-buffer choice)))))
+
+(with-eval-after-load 'ergoemacs-functions
+  (advice-add 'ergoemacs-switch-to-buffer :override #'ai-switch-to-buffer))
+
 (defun ai-wt--git (dir &rest args)
   "Run git with ARGS in DIR and return its output, trimmed.
 Signal an error carrying git's own message when the command fails."
