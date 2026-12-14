@@ -372,7 +372,7 @@ claude_stall() {
         | @tsv' 2>/dev/null)
     IFS=$'\t' read -r ts text <<<"$line"
     if [[ ${text-} != *"hit your"*"limit"* ]]; then printf '1 0\n'; return; fi
-    said=$(date -d "$ts" +%s 2>/dev/null) || said=$(date +%s)
+    said=$(date -d "$ts" +%s 2>/dev/null) || said=$(stat -c %Y -- "$file")
     reset=
     if [[ $text =~ resets\ (([A-Z][a-z]{2})\ ([0-9]{1,2}),\ )?([0-9]{1,2})(:([0-9]{2}))?\ ?([ap]m)\ \(([^\)]+)\) ]]; then
         local mon=${BASH_REMATCH[2]} day=${BASH_REMATCH[3]} hour=${BASH_REMATCH[4]}
@@ -710,6 +710,8 @@ survey_repo() {
             [ "$limit" -gt "$limited_until" ] && limited_until=$limit
             continue
         fi
+        # The same worktree on the other machine may have an agent at work.
+        wt_running "$repo" "$d" && continue
         b=$(basename -- "$d")
         if [[ $b =~ ^$repo-issue([0-9]+)$ ]]; then
             n=${BASH_REMATCH[1]}
@@ -725,6 +727,12 @@ survey_repo() {
             n=${BASH_REMATCH[1]}
             grep -qE "^(pr|fix) $n\$" <<<"${held[$repo]}" && continue
             skipped "$repo" pr "$n" && continue
+            # Not a draft, nor claimed by anyone but you (your own agent's
+            # claim is the one it made before it stopped).
+            jq -e --argjson n "$n" --arg me "$me" 'any(.[]; .number == $n and .draft)
+                   or any(.[]; .number == $n
+                          and (.claimed | split(",") | map(select(. != "" and . != $me)) | length > 0))' \
+               <<<"$prs" >/dev/null && continue
             if jq -e --argjson n "$n" 'any(.[]; .number == $n and (.reviewed | not))' \
                   <<<"$prs" >/dev/null; then
                 grep -qx "$n" <<<"$resume_prs" || resume_prs+="$n"$'\n'
@@ -845,15 +853,21 @@ agent_running_on() {
 
 # Tell the agents that stopped on the usage limit, now lifted, to carry on:
 # typed into their session once its screen is still, on whichever machine.
+# One told already is not told again for an hour (lines of "epoch host dir"
+# in AI_AUTO_NUDGED), in case what was typed never reached it.
 LIMIT_PROMPT=${AI_AUTO_LIMIT_PROMPT:-"The usage limit you stopped on has reset: please carry on where you left off."}
+NUDGED=${AI_AUTO_NUDGED:-$HOME/.cache/ai-auto.nudged}
 nudge_limited() {
     local entry host d what session
     for entry in "${nudges[@]}"; do
         IFS=$'\t' read -r host d what <<<"$entry"
+        [ -f "$NUDGED" ] && awk -v h="$host" -v d="$d" -v since=$(( now - 3600 )) '
+            $1 >= since && $2 == h && $3 == d { f = 1 } END { exit !f }' "$NUDGED" && continue
         if [ "$dry" = 1 ]; then say "would tell to carry on, its usage limit lifted: $what in $d on $(host_name "$host")"; continue; fi
         session=$(ai_ask_session "$d")
         ai_ask_on "$host" 30 ". \"\$(command -v ai-ask)\" && ai_ask_when_ready $(printf '%q ' "$AGENT" "$session" "$LIMIT_PROMPT" "carrying on")" \
                  >/dev/null 2>&1 &&
+            printf '%s %s %s\n' "$now" "$host" "$d" >>"$NUDGED" &&
             note "told $what in $d on $(host_name "$host") to carry on: its usage limit has lifted"
     done
 }
