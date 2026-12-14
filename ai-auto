@@ -49,8 +49,13 @@
 # limit -- so the machines can be restarted and the work goes on.  Not ones
 # paused while idle, which wait for you.  An agent still running that stopped
 # on claude's usage limit holds its slot and, once the time it resets has
-# passed, is told to carry on (AI_AUTO_LIMIT_PROMPT); while the limit is in
-# force -- it is the account's -- a pass starts nothing at all.
+# passed, is told to carry on (AI_AUTO_LIMIT_PROMPT) -- unless it has
+# claude's limit menu open, which waits on you; while the limit is in force
+# -- it is the account's -- a pass starts nothing at all.
+#
+# The agents waiting on you -- idle for --idle minutes, or at the limit menu
+# -- are mailed to you (ai-mail), each with the end of its screen, whenever
+# one is on the list that was not on the last one mailed.
 #
 # An idle agent whose work is finished is ended, each pass, so it gives its
 # memory back: on an issue that is closed or has its pull request, or on a
@@ -138,6 +143,8 @@
 #                        memory (default ~/.cache/ai-auto.paused)
 #   AI_AUTO_LOG          log of what was started (default ~/.cache/ai-auto.log)
 #   AI_AUTO_LIMIT_PROMPT what an agent stopped on the usage limit is told once it lifts
+#   AI_AUTO_MAILED       the agents waiting on you last mailed about
+#                        (default ~/.cache/ai-auto.mailed); see ai-mail
 #   AI_AUTO_FIX_ON       what a fix agent is started for, of conflicts, ci and
 #                        changes (default "conflicts ci changes")
 #   AI_AUTO_FIXED        the fixes started, so none is started twice for the
@@ -295,6 +302,8 @@ declare -A paused_host                         # repo#kind#n -> machine it was p
 declare -a down_hosts                          # machines that did not answer this pass
 declare -A started_on                          # host -> agents started there this pass
 declare -a nudges                              # host<TAB>dir<TAB>what: limit lifted, to carry on
+declare -a limited_agents                      # host<TAB>dir<TAB>what<TAB>limit: stopped on the usage limit
+declare -a needs_input                         # host<TAB>dir<TAB>what<TAB>why: waiting on you
 limited_until=0                                # when the usage limit still in force lifts
 
 # What is wrong with a pull request, as the words its fix agent is asked
@@ -548,15 +557,12 @@ finished() {
 at_work() {
     local kind=$1 repo=$2 n=$3 d=$4 idle=$5 host=$6 line
     # Stopped on the usage limit (the caller's LIMIT, from claude_stall): it
-    # holds its slot, not idle but waiting, and is told to carry on once the
-    # limit has lifted.
+    # holds its slot, not idle but waiting; see sort_limited.
     if [ "${limit:-0}" -gt 0 ]; then
         idle=0
-        if [ "$limit" -le "$now" ]; then
-            nudges+=("$host"$'\t'"$d"$'\t'"$kind $repo#$n")
-        elif [ "$limit" -gt "$limited_until" ]; then
+        limited_agents+=("$host"$'\t'"$d"$'\t'"$kind $repo#$n"$'\t'"$limit")
+        [ "$limit" -gt "$now" ] && [ "$limit" -gt "$limited_until" ] &&
             limited_until=$limit
-        fi
     fi
     line=$(printf '%-6s %s#%s  idle %sm  %s:%s' "$kind" "$repo" "$n" "$idle" \
                   "$(host_name "$host")" "$d")
@@ -865,18 +871,72 @@ nudge_limited() {
             $1 >= since && $2 == h && $3 == d { f = 1 } END { exit !f }' "$NUDGED" && continue
         if [ "$dry" = 1 ]; then say "would tell to carry on, its usage limit lifted: $what in $d on $(host_name "$host")"; continue; fi
         session=$(ai_ask_session "$d")
-        # Claude leaves its usage-limit menu open ("What do you want to do?
-        # ... Wait for limit to reset"), which would take what is typed:
-        # Escape closes it, choosing nothing.
-        ai_ask_on "$host" 30 "t=$(printf '%q' "=$session:")
-                 if tmux -L $AGENT capture-pane -p -t \"\$t\" | grep -q 'Wait for limit to reset'; then
-                     tmux -L $AGENT send-keys -t \"\$t\" Escape; sleep 1
-                 fi
-                 . \"\$(command -v ai-ask)\" && ai_ask_when_ready $(printf '%q ' "$AGENT" "$session" "$LIMIT_PROMPT" "carrying on")" \
+        ai_ask_on "$host" 30 ". \"\$(command -v ai-ask)\" && ai_ask_when_ready $(printf '%q ' "$AGENT" "$session" "$LIMIT_PROMPT" "carrying on")" \
                  >/dev/null 2>&1 &&
             printf '%s %s %s\n' "$now" "$host" "$d" >>"$NUDGED" &&
             note "told $what in $d on $(host_name "$host") to carry on: its usage limit has lifted"
     done
+}
+
+# The last LINES lines with anything on them of the screen of the agent in DIR
+# on HOST; nothing when it has no session.
+screen_of() {
+    local host=$1 d=$2 lines=${3:-12} t
+    t="=$(ai_ask_session "$d"):"
+    ai_ask_on "$host" 20 "tmux -L $(printf '%q' "$AGENT") capture-pane -p -t $(printf '%q' "$t") | grep -v '^[[:space:]]*\$' | tail -n $lines" 2>/dev/null
+}
+
+# Of the agents stopped on the usage limit: one with claude's limit menu open
+# ("What do you want to do? ... Wait for limit to reset") is waiting on you --
+# to raise the limit, or to wait -- and is mailed about rather than typed at;
+# one at its prompt is told to carry on once the limit has lifted.
+sort_limited() {
+    local entry host d what limit
+    for entry in "${limited_agents[@]}"; do
+        IFS=$'\t' read -r host d what limit <<<"$entry"
+        if screen_of "$host" "$d" 30 | grep -q 'Wait for limit to reset'; then
+            needs_input+=("$host"$'\t'"$d"$'\t'"$what"$'\t'"stopped on the usage limit, with its menu open: raise the limit, or choose to wait")
+        elif [ "$limit" -le "$now" ]; then
+            nudges+=("$host"$'\t'"$d"$'\t'"$what")
+        fi
+    done
+}
+
+# Mail you the agents waiting on you -- those still for --idle minutes, as
+# like as not asking you something, and those sort_limited found at claude's
+# limit menu -- each with the end of its screen, which is what it is asking.
+# Only when one is on the list that was not on the last one mailed
+# (AI_AUTO_MAILED), so the same list is not mailed every pass; see ai-mail.
+MAILED=${AI_AUTO_MAILED:-$HOME/.cache/ai-auto.mailed}
+mail_needs_input() {
+    local entry idle repo kind n d host what why keys= new=0 body= count=0 screen
+    for entry in "${idle_agents[@]}"; do
+        IFS=$'\t' read -r idle repo kind n d host <<<"$entry"
+        needs_input+=("$host"$'\t'"$d"$'\t'"$kind $repo#$n"$'\t'"still for ${idle}m")
+    done
+    for entry in "${needs_input[@]}"; do
+        IFS=$'\t' read -r host d what why <<<"$entry"
+        screen=$(screen_of "$host" "$d")
+        [ -n "$screen" ] || continue        # ended meanwhile (make_room)
+        count=$(( count + 1 ))
+        keys+="$host $d"$'\n'
+        grep -qxF -- "$host $d" "$MAILED" 2>/dev/null || new=$(( new + 1 ))
+        body+="$what on $(host_name "$host"): $why
+  $d
+  join it: C-c a j $(host_name "$host"):$AGENT/$(ai_ask_session "$d"), or ai-idle --join
+$(sed 's/^/  | /' <<<"$screen")
+
+"
+    done
+    [ "$new" -gt 0 ] || return 0
+    local subject="ai-auto: $count agent$([ "$count" = 1 ] || echo s) waiting on you ($new new)"
+    if [ "$dry" = 1 ]; then say "would mail: $subject"; return 0; fi
+    if printf '%s' "$body" | ai-mail "$subject"; then
+        printf '%s' "$keys" >"$MAILED"
+        note "mailed: $subject"
+    else
+        say "could not mail: $subject" >&2
+    fi
 }
 
 # End the idle agents whose work is finished: see the top.
@@ -1183,7 +1243,7 @@ pass() {
     busy_lines=() idle_lines=() idle_agents=() finished_agents=()
     busy_issues=() busy_prs=() busy_fixes=() cand_issues=() cand_prs=() cand_fixes=()
     fix_why=() fix_last=() standing=() held=() worktrees=() paused_host=() down_hosts=()
-    started_on=() nudges=() limited_until=0 now=$(date +%s)
+    started_on=() nudges=() limited_agents=() needs_input=() limited_until=0 now=$(date +%s)
     local repo
     for repo in "${REPOS[@]}"; do survey_repo "$repo"; done
 
@@ -1218,6 +1278,8 @@ pass() {
     fi
     end_finished
     make_room
+    sort_limited
+    mail_needs_input
     # A machine that did not answer may have an agent on any of the
     # candidates: starting nothing beats starting the same work twice.
     if [ ${#down_hosts[@]} -gt 0 ]; then

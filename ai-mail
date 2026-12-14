@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# ai-mail -- mail yourself SUBJECT, with what is on stdin as the body, through
+# gmail.
+#
+# It logs in to smtp.gmail.com as AI_MAIL_TO -- git's user.email by default --
+# with the app password mu4e and mbsync use, which authinfo-pass reads from
+# ~/.authinfo.gpg.  That file is on one machine, so when this one has no
+# password to give, each other machine of AI_HOSTS (see ai-ask) is asked to
+# send it instead; that is how ai-auto's cron, on dev1, mails through sys76.
+# gpg-agent has to have the passphrase already: nothing here can ask for it,
+# so once it has dropped it (gpg-agent.conf keeps it eight hours) nothing is
+# sent until it is given again -- reading mail in mu4e does that.
+#
+# Usage: ai-mail SUBJECT < BODY
+#        ai-mail --here SUBJECT < BODY   only from this machine
+#
+# Environment:
+#   AI_MAIL_TO     who to mail, and the gmail account to send it from
+#                  (default: git config user.email)
+
+set -uo pipefail
+
+here_only=0
+[ "${1-}" = --here ] && { here_only=1; shift; }
+case ${1-} in
+    -h|--help|'') sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"; [ -n "${1-}" ]; exit ;;
+esac
+subject=$1
+to=${AI_MAIL_TO:-$(git config --global user.email)}
+[ -n "$to" ] || { printf 'ai-mail: no AI_MAIL_TO, nor git user.email\n' >&2; exit 1; }
+body=$(cat)
+
+send_here() {
+    local pass
+    command -v authinfo-pass >/dev/null 2>&1 || return 1
+    pass=$(timeout 20 authinfo-pass smtp.gmail.com imap.gmail.com </dev/null 2>/dev/null) &&
+        [ -n "$pass" ] || return 1
+    AI_MAIL_PASS=$pass AI_MAIL_TO=$to AI_MAIL_SUBJECT=$subject python3 -c '
+import os, smtplib, sys
+from email.message import EmailMessage
+m = EmailMessage()
+m["From"] = m["To"] = os.environ["AI_MAIL_TO"]
+m["Subject"] = os.environ["AI_MAIL_SUBJECT"]
+m.set_content(sys.stdin.read())
+with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as s:
+    s.starttls()
+    s.login(os.environ["AI_MAIL_TO"], os.environ["AI_MAIL_PASS"])
+    s.send_message(m)
+' <<<"$body"
+}
+
+send_here && exit 0
+[ "$here_only" = 1 ] && { printf 'ai-mail: could not send from %s\n' "$(hostname)" >&2; exit 1; }
+
+ask=$(command -v ai-ask) || ask=$(dirname -- "$(readlink -f -- "$0")")/ai-ask
+# shellcheck source=ai-ask
+. "$ask" || exit 1
+while IFS= read -r host; do
+    ai_ask_host_here "$host" && continue
+    printf '%s' "$body" |
+        timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" \
+            "export PATH=\$HOME/.local/bin:\$PATH; AI_MAIL_TO=$(printf '%q' "$to") ai-mail --here $(printf '%q' "$subject")" &&
+        exit 0
+done < <(ai_ask_hosts)
+printf 'ai-mail: no machine could send it (is the gpg passphrase cached on the one with ~/.authinfo.gpg?)\n' >&2
+exit 1

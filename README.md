@@ -149,6 +149,7 @@ and `ai-idle`, look after the agents once they are running.
 | `ai-auto` | `~/.local/bin/ai-auto` | keeps up to two claude agents fixing reviewed pull requests, three reviewing pull requests and three fixing issues in each of nlmixr2est, rxode2 and rxode2lincmt, starting new ones in Emacs as others finish, ending finished ones and pausing idle ones when memory is short |
 | `claude-review` | `~/.local/bin/claude-review` | starts claude reviewing the unclaimed pull requests of rxode2 and nlmixr2est, each on the machine with the most free |
 | `claude-resume` | `~/.local/bin/claude-resume` | picks back up the issues whose agent was ended before it opened a pull request, on the machine their work is on |
+| `ai-mail` | `~/.local/bin/ai-mail` | mails you a subject and body through gmail, from whichever machine can read the app password; `ai-auto` mails the agents waiting on you with it |
 | `ai-sessions` | `~/.local/bin/ai-sessions` | keeps the cache of every machine's agent sessions that `C-x b` lists, rewritten by tmux hooks as sessions come and go |
 | `ai-idle` | `~/.local/bin/ai-idle` | lists the agents whose screens have gone still -- finished, or waiting on you -- longest idle first |
 
@@ -610,7 +611,16 @@ your ... limit · ... resets 1pm (America/Chicago)", read from the end of its
 conversation) holds its slot, and once that time has passed it is told to
 carry on (`AI_AUTO_LIMIT_PROMPT`).  While the limit is still in force, which is
 the account's, a pass starts nothing and tells nothing to carry on;
-`--status` says when it lifts.
+`--status` says when it lifts.  One that has claude's limit menu open ("What
+do you want to do? … Wait for limit to reset") is left at it: it waits on you.
+
+The agents waiting on you -- still for `--idle` minutes, as like as not asking
+you something, or at that menu -- are mailed to you, each with the end of its
+screen and how to join it, whenever one is on the list that was not on the last
+one mailed (`~/.cache/ai-auto.mailed`).  `ai-mail` sends it through gmail, as
+you, with the app password mu4e uses (`authinfo-pass`); that is only on sys76,
+so dev1's cron mails through sys76, which needs gpg-agent to have the
+passphrase (eight hours from when mu4e last asked for it, `gpg-agent.conf`).
 
 Issues are taken newest first (`--oldest` for the other way) from the ones
 `claude-issue` would offer, less any that are not a single task: a task list of
