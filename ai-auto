@@ -879,11 +879,13 @@ nudge_limited() {
 }
 
 # The last LINES lines with anything on them of the screen of the agent in DIR
-# on HOST; nothing when it has no session.
+# on HOST.  Status 3 when it has no session; any other failure is the machine
+# not answering, which says nothing about the agent.
 screen_of() {
     local host=$1 d=$2 lines=${3:-12} t
     t="=$(ai_ask_session "$d"):"
-    ai_ask_on "$host" 20 "tmux -L $(printf '%q' "$AGENT") capture-pane -p -t $(printf '%q' "$t") | grep -v '^[[:space:]]*\$' | tail -n $lines" 2>/dev/null
+    ai_ask_on "$host" 20 "s=\$(tmux -L $(printf '%q' "$AGENT") capture-pane -p -t $(printf '%q' "$t")) || exit 3
+                          printf '%s\\n' \"\$s\" | grep -v '^[[:space:]]*\$' | tail -n $lines" 2>/dev/null
 }
 
 # Of the agents stopped on the usage limit: one with claude's limit menu open
@@ -894,7 +896,9 @@ sort_limited() {
     local entry host d what limit
     for entry in "${limited_agents[@]}"; do
         IFS=$'\t' read -r host d what limit <<<"$entry"
-        if screen_of "$host" "$d" 30 | grep -q 'Wait for limit to reset'; then
+        local screen
+        screen=$(screen_of "$host" "$d" 30) || continue
+        if grep -q 'Wait for limit to reset' <<<"$screen"; then
             needs_input+=("$host"$'\t'"$d"$'\t'"$what"$'\t'"stopped on the usage limit, with its menu open: raise the limit, or choose to wait")
         elif [ "$limit" -le "$now" ]; then
             nudges+=("$host"$'\t'"$d"$'\t'"$what")
@@ -907,17 +911,26 @@ sort_limited() {
 # limit menu -- each with the end of its screen, which is what it is asking.
 # Only when one is on the list that was not on the last one mailed
 # (AI_AUTO_MAILED), so the same list is not mailed every pass; see ai-mail.
+# That list follows the agents: one no longer waiting drops off it, so it is
+# mailed about again if it comes back; one whose machine did not answer stays
+# as it was.
 MAILED=${AI_AUTO_MAILED:-$HOME/.cache/ai-auto.mailed}
 mail_needs_input() {
-    local entry idle repo kind n d host what why keys= new=0 body= count=0 screen
+    local entry idle repo kind n d host what why keys= new=0 body= count=0 screen st
     for entry in "${idle_agents[@]}"; do
         IFS=$'\t' read -r idle repo kind n d host <<<"$entry"
         needs_input+=("$host"$'\t'"$d"$'\t'"$kind $repo#$n"$'\t'"still for ${idle}m")
     done
     for entry in "${needs_input[@]}"; do
         IFS=$'\t' read -r host d what why <<<"$entry"
-        screen=$(screen_of "$host" "$d")
-        [ -n "$screen" ] || continue        # ended meanwhile (make_room)
+        screen=$(screen_of "$host" "$d"); st=$?
+        if [ "$st" != 0 ]; then
+            # Ended meanwhile (make_room), or its machine did not answer:
+            # then it is kept as it was.
+            [ "$st" != 3 ] && grep -qxF -- "$host $d" "$MAILED" 2>/dev/null &&
+                keys+="$host $d"$'\n'
+            continue
+        fi
         count=$(( count + 1 ))
         keys+="$host $d"$'\n'
         grep -qxF -- "$host $d" "$MAILED" 2>/dev/null || new=$(( new + 1 ))
@@ -928,9 +941,11 @@ $(sed 's/^/  | /' <<<"$screen")
 
 "
     done
-    [ "$new" -gt 0 ] || return 0
+    [ "$dry" = 1 ] && [ "$new" -gt 0 ] &&
+        say "would mail: ai-auto: $count agent(s) waiting on you ($new new)"
+    [ "$dry" = 1 ] && return 0
+    if [ "$new" = 0 ]; then printf '%s' "$keys" >"$MAILED"; return 0; fi
     local subject="ai-auto: $count agent$([ "$count" = 1 ] || echo s) waiting on you ($new new)"
-    if [ "$dry" = 1 ]; then say "would mail: $subject"; return 0; fi
     if printf '%s' "$body" | ai-mail "$subject"; then
         printf '%s' "$keys" >"$MAILED"
         note "mailed: $subject"

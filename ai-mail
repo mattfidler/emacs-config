@@ -33,6 +33,12 @@ body=$(cat)
 send_here() {
     local pass
     command -v authinfo-pass >/dev/null 2>&1 || return 1
+    # gpg-agent without the passphrase would put up its pinentry on this
+    # machine's desktop, with no one there to answer it: fail at once instead.
+    if [ -r "$HOME/.authinfo.gpg" ] && [ -z "${AUTHINFO-}" ]; then
+        gpg --batch --pinentry-mode error --quiet --decrypt "$HOME/.authinfo.gpg" \
+            >/dev/null 2>&1 </dev/null || return 1
+    fi
     pass=$(timeout 20 authinfo-pass smtp.gmail.com imap.gmail.com </dev/null 2>/dev/null) &&
         [ -n "$pass" ] || return 1
     AI_MAIL_PASS=$pass AI_MAIL_TO=$to AI_MAIL_SUBJECT=$subject python3 -c '
