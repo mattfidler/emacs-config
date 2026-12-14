@@ -41,6 +41,17 @@
 # spinner all the time, so it never looks idle.  --status lists the idle ones,
 # and ai-idle lists every agent that has gone still.
 #
+# Agents that ended before their work was done are carried on, ahead of
+# new work, where their worktree is, continuing their conversation: on an
+# issue still open with no pull request up from it and no one else on it, or
+# on a pull request still to review or to fix, whose worktree has a
+# conversation.  Whatever ended them -- a reboot, an Emacs restart, the usage
+# limit -- so the machines can be restarted and the work goes on.  Not ones
+# paused while idle, which wait for you.  An agent still running that stopped
+# on claude's usage limit holds its slot and, once the time it resets has
+# passed, is told to carry on (AI_AUTO_LIMIT_PROMPT); while the limit is in
+# force -- it is the account's -- a pass starts nothing at all.
+#
 # An idle agent whose work is finished is ended, each pass, so it gives its
 # memory back: on an issue that is closed or has its pull request, or on a
 # pull request that is closed, merged, or reviewed with nothing left to fix.
@@ -126,6 +137,7 @@
 #   AI_AUTO_PAUSED       agents --stop ended, to resume, and idle ones paused for
 #                        memory (default ~/.cache/ai-auto.paused)
 #   AI_AUTO_LOG          log of what was started (default ~/.cache/ai-auto.log)
+#   AI_AUTO_LIMIT_PROMPT what an agent stopped on the usage limit is told once it lifts
 #   AI_AUTO_FIX_ON       what a fix agent is started for, of conflicts, ci and
 #                        changes (default "conflicts ci changes")
 #   AI_AUTO_FIXED        the fixes started, so none is started twice for the
@@ -282,6 +294,8 @@ declare -A worktrees                           # repo -> its worktrees, see surv
 declare -A paused_host                         # repo#kind#n -> machine it was paused on
 declare -a down_hosts                          # machines that did not answer this pass
 declare -A started_on                          # host -> agents started there this pass
+declare -a nudges                              # host<TAB>dir<TAB>what: limit lifted, to carry on
+limited_until=0                                # when the usage limit still in force lifts
 
 # What is wrong with a pull request, as the words its fix agent is asked
 # about: PROBLEMS is a comma-separated list of conflicts, ci and changes.
@@ -337,10 +351,51 @@ this_host() {
     printf 'localhost'
 }
 
+# Whether claude has had a conversation in DIR, and when the usage limit it
+# stopped on lifts, as "HIST LIMIT": HIST 1 or 0, LIMIT 0 unless the last
+# thing in its latest conversation is claude saying the account has hit its
+# limit ("You've hit your ... limit · ... resets Dec 13, 1pm (America/Chicago)"),
+# and then the time that resets, in seconds since the epoch -- an hour after
+# it was said when the time cannot be read.  CHECK 0 skips reading the
+# conversation, for an agent plainly at work.
+claude_stall() {
+    local dir=$1 check=${2:-1} real project file line ts text said reset
+    real=$(cd "$dir" 2>/dev/null && pwd -P) || real=$dir
+    project=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/${real//[!A-Za-z0-9]/-}
+    file=$(ls -t -- "$project"/*.jsonl 2>/dev/null | head -n1)
+    [ -n "$file" ] || { printf '0 0\n'; return; }
+    [ "$check" = 1 ] || { printf '1 0\n'; return; }
+    line=$(tail -n 40 -- "$file" | jq -nrR '
+        [inputs | fromjson? // empty | select(.type == "user" or .type == "assistant")]
+        | last // empty | select(.isApiErrorMessage == true)
+        | [.timestamp, ([.message.content[]? | select(.type == "text") | .text] | join(" "))]
+        | @tsv' 2>/dev/null)
+    IFS=$'\t' read -r ts text <<<"$line"
+    if [[ ${text-} != *"hit your"*"limit"* ]]; then printf '1 0\n'; return; fi
+    said=$(date -d "$ts" +%s 2>/dev/null) || said=$(date +%s)
+    reset=
+    if [[ $text =~ resets\ (([A-Z][a-z]{2})\ ([0-9]{1,2}),\ )?([0-9]{1,2})(:([0-9]{2}))?\ ?([ap]m)\ \(([^\)]+)\) ]]; then
+        local mon=${BASH_REMATCH[2]} day=${BASH_REMATCH[3]} hour=${BASH_REMATCH[4]}
+        local min=${BASH_REMATCH[6]:-00} ampm=${BASH_REMATCH[7]} zone=${BASH_REMATCH[8]}
+        if [ -n "$mon" ]; then
+            reset=$(TZ=$zone date -d "$mon $day $(TZ=$zone date -d "@$said" +%Y) $hour:$min $ampm" +%s 2>/dev/null)
+            # Said in December of a reset in January.
+            [ -n "$reset" ] && [ "$reset" -lt $(( said - 86400 )) ] &&
+                reset=$(TZ=$zone date -d "$mon $day $(( $(TZ=$zone date -d "@$said" +%Y) + 1 )) $hour:$min $ampm" +%s 2>/dev/null)
+        else
+            reset=$(TZ=$zone date -d "$(TZ=$zone date -d "@$said" +%F) $hour:$min $ampm" +%s 2>/dev/null)
+            [ -n "$reset" ] && [ "$reset" -le "$said" ] && reset=$(( reset + 86400 ))
+        fi
+    fi
+    printf '1 %s\n' "${reset:-$(( said + 3600 ))}"
+}
+
 # Every worktree of REPO on this machine, one a line: its directory, the
 # branch it has checked out (refs/heads/..., or the one a rebase part way
 # through holds), whether that directory is there, whether an agent is in it,
-# and the minutes its screen has been still.  --worktrees prints this.
+# the minutes its screen has been still, and claude_stall's two: whether
+# claude has had a conversation there, and when the usage limit it stopped on
+# lifts (0 for none).  --worktrees prints this.
 here_worktrees() {
     local root=$SRC/$1 dir branch gd f run idle sessions agent
     [ -d "$root/.git" ] || return 0
@@ -353,20 +408,25 @@ here_worktrees() {
              /^branch /   { b = substr($0, 8) }
              END          { if (d != "") print d "\t" b }' |
         while IFS=$'\t' read -r dir branch; do
-            run=0 idle=0
+            run=0 idle=0 stall='0 0'
             if grep -qxF -- "$(ai_ask_session "$dir")" <<<"$sessions"; then
                 run=1 idle=$(idle_for "$dir")
             fi
+            # An agent whose screen is changing is at work, not stopped on
+            # its limit: its conversation is not worth reading.
+            [ -d "$dir" ] &&
+                stall=$(claude_stall "$dir" "$([ "$run" = 0 ] || [ "$idle" -ge 2 ] && echo 1 || echo 0)")
             # A detached worktree has no branch: "-", since read with a tab
             # for IFS runs two tabs together and would shift every field after.
-            printf '%s\t%s\t%s\t%s\t%s\n' "$dir" "${branch:--}" \
-                   "$([ -d "$dir" ] && echo 1 || echo 0)" "$run" "$idle"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$dir" "${branch:--}" \
+                   "$([ -d "$dir" ] && echo 1 || echo 0)" "$run" "$idle" \
+                   "${stall% *}" "${stall#* }"
         done
     # A worktree part way through a rebase is listed as detached, yet still
     # holds its branch.
     for gd in "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)"/worktrees/*/; do
         for f in "$gd"rebase-merge/head-name "$gd"rebase-apply/head-name; do
-            [ -f "$f" ] && printf '%s\t%s\t0\t0\t0\n' "$gd" "$(cat "$f")"
+            [ -f "$f" ] && printf '%s\t%s\t0\t0\t0\t0\t0\n' "$gd" "$(cat "$f")"
         done
     done
 }
@@ -487,6 +547,17 @@ finished() {
 # at work, unless it is idle.
 at_work() {
     local kind=$1 repo=$2 n=$3 d=$4 idle=$5 host=$6 line
+    # Stopped on the usage limit (the caller's LIMIT, from claude_stall): it
+    # holds its slot, not idle but waiting, and is told to carry on once the
+    # limit has lifted.
+    if [ "${limit:-0}" -gt 0 ]; then
+        idle=0
+        if [ "$limit" -le "$now" ]; then
+            nudges+=("$host"$'\t'"$d"$'\t'"$kind $repo#$n")
+        elif [ "$limit" -gt "$limited_until" ]; then
+            limited_until=$limit
+        fi
+    fi
     line=$(printf '%-6s %s#%s  idle %sm  %s:%s' "$kind" "$repo" "$n" "$idle" \
                   "$(host_name "$host")" "$d")
     if [ "$idle" -ge "$idle_limit" ]; then
@@ -535,9 +606,15 @@ survey_repo() {
     # Agents at work, on every machine.
     survey_hosts "$repo"
     busy_issues[$repo]=0 busy_prs[$repo]=0 busy_fixes[$repo]=0
-    local host branch there run idle
-    while IFS=$'\t' read -r host d branch there run idle; do
-        [ "$run" = 1 ] || continue
+    local host branch there run idle hist limit stalled=
+    while IFS=$'\t' read -r host d branch there run idle hist limit; do
+        hist=${hist:-0} limit=${limit:-0}
+        if [ "$run" != 1 ]; then
+            # No agent: one to carry on, perhaps; see below.
+            [ "$there" = 1 ] && [ "$hist" = 1 ] &&
+                stalled+="$host"$'\t'"$d"$'\t'"$limit"$'\n'
+            continue
+        fi
         b=$(basename -- "$d")
         if [[ $b =~ ^$repo-issue([0-9]+)$ ]]; then
             n=${BASH_REMATCH[1]}
@@ -619,6 +696,43 @@ survey_repo() {
 
     # Issues to take.
     claims=$(ai_ask_issue_claims "$root" | cut -f1 | sort -u | jq -R 'tonumber? // empty' | jq -s .)
+
+    # Agents that ended before their work was done, to carry on ahead of
+    # anything new, on the machine their worktree is on, continuing their
+    # conversation -- whatever ended it: the usage limit, a reboot, an Emacs
+    # restart.  On an issue still open with no pull request up yet and no one
+    # else on it, or on a pull request still to review, or still to fix.  Not
+    # one paused while idle, which waits for you; nor before the limit it
+    # stopped on has lifted.
+    while IFS=$'\t' read -r host d limit; do
+        [ -n "$d" ] || continue
+        if [ "$limit" -gt "$now" ]; then
+            [ "$limit" -gt "$limited_until" ] && limited_until=$limit
+            continue
+        fi
+        b=$(basename -- "$d")
+        if [[ $b =~ ^$repo-issue([0-9]+)$ ]]; then
+            n=${BASH_REMATCH[1]}
+            grep -qx "issue $n" <<<"${held[$repo]}" && continue
+            grep -q "^$n"$'\t' <<<"$resume_issues" && continue
+            skipped "$repo" issue "$n" && continue
+            jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$issues" >/dev/null || continue
+            jq -e --arg re "^issue-$n(-part[0-9]+)?\$" 'any(.[]; .headRefName | test($re))' \
+               <<<"$heads" >/dev/null && continue
+            jq -e --argjson n "$n" 'index($n)' <<<"$claims" >/dev/null && continue
+            resume_issues+="$n"$'\t'"(carry on)"$'\n'
+        elif [[ $b =~ ^$repo-.*pr([0-9]+)$ ]]; then
+            n=${BASH_REMATCH[1]}
+            grep -qE "^(pr|fix) $n\$" <<<"${held[$repo]}" && continue
+            skipped "$repo" pr "$n" && continue
+            if jq -e --argjson n "$n" 'any(.[]; .number == $n and (.reviewed | not))' \
+                  <<<"$prs" >/dev/null; then
+                grep -qx "$n" <<<"$resume_prs" || resume_prs+="$n"$'\n'
+            elif [ -n "${fix_why[$repo#$n]-}" ]; then
+                grep -q "^$n"$'\t' <<<"$resume_fixes" || resume_fixes+="$n"$'\t'"(carry on)"$'\n'
+            fi
+        fi
+    done <<<"$stalled"
     cand_issues[$repo]=$resume_issues$(
         jq -r --argjson claims "$claims" --argjson heads "$heads" \
               --arg words "$SKIP_WORDS" --arg labels "$SKIP_LABELS" \
@@ -727,6 +841,21 @@ agent_running_on() {
     else
         ai_ask_on "$host" 30 "[ -d $(printf '%q' "$d") ] && tmux -L $(printf '%q' "$AGENT") has-session -t $(printf '%q' "=$(ai_ask_session "$d")")" >/dev/null 2>&1
     fi
+}
+
+# Tell the agents that stopped on the usage limit, now lifted, to carry on:
+# typed into their session once its screen is still, on whichever machine.
+LIMIT_PROMPT=${AI_AUTO_LIMIT_PROMPT:-"The usage limit you stopped on has reset: please carry on where you left off."}
+nudge_limited() {
+    local entry host d what session
+    for entry in "${nudges[@]}"; do
+        IFS=$'\t' read -r host d what <<<"$entry"
+        if [ "$dry" = 1 ]; then say "would tell to carry on, its usage limit lifted: $what in $d on $(host_name "$host")"; continue; fi
+        session=$(ai_ask_session "$d")
+        ai_ask_on "$host" 30 ". \"\$(command -v ai-ask)\" && ai_ask_when_ready $(printf '%q ' "$AGENT" "$session" "$LIMIT_PROMPT" "carrying on")" \
+                 >/dev/null 2>&1 &&
+            note "told $what in $d on $(host_name "$host") to carry on: its usage limit has lifted"
+    done
 }
 
 # End the idle agents whose work is finished: see the top.
@@ -1033,7 +1162,7 @@ pass() {
     busy_lines=() idle_lines=() idle_agents=() finished_agents=()
     busy_issues=() busy_prs=() busy_fixes=() cand_issues=() cand_prs=() cand_fixes=()
     fix_why=() fix_last=() standing=() held=() worktrees=() paused_host=() down_hosts=()
-    started_on=()
+    started_on=() nudges=() limited_until=0 now=$(date +%s)
     local repo
     for repo in "${REPOS[@]}"; do survey_repo "$repo"; done
 
@@ -1053,6 +1182,8 @@ pass() {
         awk '$5 != "idle" { print "  " $1, $2, $3, $4, $6 }' "$PAUSED" 2>/dev/null | grep . || say "  none"
         say "Paused while idle, for you to pick back up (claude-issue / claude-pr):"
         awk '$5 == "idle" { print "  " $1, $2, $3, $4, $6 }' "$PAUSED" 2>/dev/null | grep . || say "  none"
+        [ "$limited_until" -gt "$now" ] &&
+            say "Out of usage: claude's limit lifts $(date -d "@$limited_until" '+%a %F %R')"
         say "Idle, not counted (still for ${idle_limit}m or more):"
         [ ${#idle_lines[@]} -gt 0 ] && printf '  %s\n' "${idle_lines[@]}" || say "  none"
         for repo in "${REPOS[@]}"; do
@@ -1072,6 +1203,13 @@ pass() {
         say "starting nothing this pass: $(for h in "${down_hosts[@]}"; do host_name "$h"; printf ' '; done)did not answer"
         return
     fi
+    # The usage limit is the account's: until it lifts, a new agent, or one
+    # told to carry on, would only stop on it again.
+    if [ "$limited_until" -gt "$now" ]; then
+        say "starting nothing this pass: claude is out of usage until $(date -d "@$limited_until" '+%a %F %R')"
+        return
+    fi
+    nudge_limited
     # Nearest the end of the line first: fixing what is reviewed, then
     # reviewing, and only then opening more pull requests from issues.
     fill fix "$max_fixes" cand_fixes busy_fixes

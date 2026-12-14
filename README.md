@@ -597,6 +597,21 @@ it started, keeping their worktrees and conversations, and lists them in
 `~/.cache/ai-auto.paused`; later passes resume those first, as memory allows,
 with `claude --continue`, and drop the ones that finished meanwhile.
 
+Agents that ended before their work was done are carried on too, ahead of new
+work, on whichever machine has their worktree, continuing their conversation
+(`claude --continue`): an issue worktree with a conversation, the issue still
+open, no pull request up from it yet and no one else on it; or a pull request
+worktree with a conversation, the pull request still to review or to fix.
+Whatever ended them -- a reboot of either machine, an Emacs restart, the usage
+limit -- the next pass picks them back up, so the machines can be restarted
+and the work goes on where it was.  Ones paused while idle are still left for
+you.  An agent still running that stopped on claude's usage limit ("You've hit
+your ... limit · ... resets 1pm (America/Chicago)", read from the end of its
+conversation) holds its slot, and once that time has passed it is told to
+carry on (`AI_AUTO_LIMIT_PROMPT`).  While the limit is still in force, which is
+the account's, a pass starts nothing and tells nothing to carry on;
+`--status` says when it lifts.
+
 Issues are taken newest first (`--oldest` for the other way) from the ones
 `claude-issue` would offer, less any that are not a single task: a task list of
 two or more items, a bullet list of other issues, a title or label saying
