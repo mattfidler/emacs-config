@@ -865,7 +865,14 @@ nudge_limited() {
             $1 >= since && $2 == h && $3 == d { f = 1 } END { exit !f }' "$NUDGED" && continue
         if [ "$dry" = 1 ]; then say "would tell to carry on, its usage limit lifted: $what in $d on $(host_name "$host")"; continue; fi
         session=$(ai_ask_session "$d")
-        ai_ask_on "$host" 30 ". \"\$(command -v ai-ask)\" && ai_ask_when_ready $(printf '%q ' "$AGENT" "$session" "$LIMIT_PROMPT" "carrying on")" \
+        # Claude leaves its usage-limit menu open ("What do you want to do?
+        # ... Wait for limit to reset"), which would take what is typed:
+        # Escape closes it, choosing nothing.
+        ai_ask_on "$host" 30 "t=$(printf '%q' "=$session:")
+                 if tmux -L $AGENT capture-pane -p -t \"\$t\" | grep -q 'Wait for limit to reset'; then
+                     tmux -L $AGENT send-keys -t \"\$t\" Escape; sleep 1
+                 fi
+                 . \"\$(command -v ai-ask)\" && ai_ask_when_ready $(printf '%q ' "$AGENT" "$session" "$LIMIT_PROMPT" "carrying on")" \
                  >/dev/null 2>&1 &&
             printf '%s %s %s\n' "$now" "$host" "$d" >>"$NUDGED" &&
             note "told $what in $d on $(host_name "$host") to carry on: its usage limit has lifted"
