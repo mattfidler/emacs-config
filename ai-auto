@@ -148,6 +148,8 @@
 #                        memory (default ~/.cache/ai-auto.paused)
 #   AI_AUTO_LOG          log of what was started (default ~/.cache/ai-auto.log)
 #   AI_AUTO_LIMIT_PROMPT what an agent stopped on the usage limit is told once it lifts
+#   AI_AUTO_LOGIN_PROMPT what an agent stopped at claude's "Please run /login" is
+#                        told once claude is logged in again
 #   AI_AUTO_CLOSE_IDLE   default for --close-idle
 #   AI_AUTO_MAILED       the agents asking you something last mailed about
 #                        (default ~/.cache/ai-auto.mailed); see ai-mail
@@ -307,6 +309,7 @@ declare -A held                                # repo -> "kind n" paused while i
 declare -A worktrees                           # repo -> its worktrees, see survey_hosts
 declare -A paused_host                         # repo#kind#n -> machine it was paused on
 declare -a down_hosts                          # machines that did not answer this pass
+declare -a logged_out                          # machines whose claude is not logged in
 declare -A started_on                          # host -> agents started there this pass
 declare -a nudges                              # host<TAB>dir<TAB>what: limit lifted, to carry on
 declare -a limited_agents                      # host<TAB>dir<TAB>what<TAB>limit: stopped on the usage limit
@@ -532,7 +535,7 @@ place() {
         # none has: the pass is full.
         local h u score best_score= answered=0
         while IFS= read -r h; do
-            [[ " ${down_hosts[*]} " == *" $h "* ]] && continue
+            [[ " ${down_hosts[*]} ${logged_out[*]} " == *" $h "* ]] && continue
             read -r u score < <(ai_ask_free "$h") && [ -n "$score" ] || continue
             answered=1
             [ "$u" -lt "$mem_limit" ] || continue
@@ -545,7 +548,7 @@ place() {
         [ "$answered" = 1 ] && return 3
         return 1
     fi
-    [[ " ${down_hosts[*]} " == *" $host "* ]] && return 1
+    [[ " ${down_hosts[*]} ${logged_out[*]} " == *" $host "* ]] && return 1
     used=$(host_mem "$host") || return 1
     printf '%s %s\n' "$host" "$used"
 }
@@ -871,18 +874,46 @@ agent_running_on() {
 LIMIT_PROMPT=${AI_AUTO_LIMIT_PROMPT:-"The usage limit you stopped on has reset: please carry on where you left off."}
 NUDGED=${AI_AUTO_NUDGED:-$HOME/.cache/ai-auto.nudged}
 nudge_limited() {
-    local entry host d what session
+    local entry host d what prompt why session
     for entry in "${nudges[@]}"; do
-        IFS=$'\t' read -r host d what <<<"$entry"
+        IFS=$'\t' read -r host d what prompt why <<<"$entry"
+        prompt=${prompt:-$LIMIT_PROMPT} why=${why:-its usage limit has lifted}
         [ -f "$NUDGED" ] && awk -v h="$host" -v d="$d" -v since=$(( now - 3600 )) '
             $1 >= since && $2 == h && $3 == d { f = 1 } END { exit !f }' "$NUDGED" && continue
-        if [ "$dry" = 1 ]; then say "would tell to carry on, its usage limit lifted: $what in $d on $(host_name "$host")"; continue; fi
+        if [ "$dry" = 1 ]; then say "would tell to carry on, $why: $what in $d on $(host_name "$host")"; continue; fi
         session=$(ai_ask_session "$d")
-        ai_ask_on "$host" 30 ". \"\$(command -v ai-ask)\" && ai_ask_when_ready $(printf '%q ' "$AGENT" "$session" "$LIMIT_PROMPT" "carrying on")" \
+        ai_ask_on "$host" 30 ". \"\$(command -v ai-ask)\" && ai_ask_when_ready $(printf '%q ' "$AGENT" "$session" "$prompt" "carrying on")" \
                  >/dev/null 2>&1 &&
             printf '%s %s %s\n' "$now" "$host" "$d" >>"$NUDGED" &&
-            note "told $what in $d on $(host_name "$host") to carry on: its usage limit has lifted"
+            note "told $what in $d on $(host_name "$host") to carry on: $why"
     done
+}
+
+# Whether claude is logged in on each machine that answered.  One that is not
+# is listed in logged_out: nothing is started there, since an agent would only
+# stop at "Please run /login", and you are mailed about it.  On one that is,
+# the agents stopped at that -- started while it was not -- are told to carry
+# on (AI_AUTO_LOGIN_PROMPT), as nudge_limited tells them -- the ones with
+# claude's "Not logged in · run /login" line, alone, at the bottom of the screen.
+LOGIN_PROMPT=${AI_AUTO_LOGIN_PROMPT:-"You are logged in again: please carry on where you left off."}
+check_logins() {
+    local host state d
+    while IFS= read -r host; do
+        [[ " ${down_hosts[*]} " == *" $host "* ]] && continue
+        state=$(ai_ask_on "$host" 30 'claude auth status 2>/dev/null' 2>/dev/null </dev/null |
+                    jq -r '.loggedIn // empty' 2>/dev/null)
+        case $state in
+            false) logged_out+=("$host"); continue ;;
+            true)  ;;
+            *)     continue ;;          # could not tell: leave it be
+        esac
+        while IFS= read -r d; do
+            [ -n "$d" ] && nudges+=("$host"$'\t'"$d"$'\t'"the agent"$'\t'"$LOGIN_PROMPT"$'\t'"claude is logged in again")
+        done < <(ai_ask_on "$host" 30 "for s in \$(tmux -L $(printf '%q' "$AGENT") ls -F '#{session_name}' 2>/dev/null); do
+                     tmux -L $(printf '%q' "$AGENT") capture-pane -p -t \"=\$s:\" | grep -v '^[[:space:]]*\$' | tail -n 8 | grep -qE '^[[:space:]]*Not logged in · run /login[[:space:]]*\$' &&
+                         tmux -L $(printf '%q' "$AGENT") display -p -t \"=\$s:\" '#{session_path}'
+                 done" 2>/dev/null </dev/null)
+    done < <(ai_ask_hosts)
 }
 
 # The last LINES lines with anything on them of the screen of the agent in DIR
@@ -987,6 +1018,18 @@ $(sed 's/^/  | /' <<<"$screen")
 
 "
     done
+    # A machine whose claude is logged out: said first, mailed once.
+    local login_body=
+    for host in "${logged_out[@]}"; do
+        keys+="login $host"$'\n'
+        grep -qxF -- "login $host" "$MAILED" 2>/dev/null || new=$(( new + 1 ))
+        count=$(( count + 1 ))
+        login_body+="claude is not logged in on $(host_name "$host"): nothing is started there until it is.
+  Log in there (claude, then /login); the agents stopped at \"Please run /login\" are then told to carry on.
+
+"
+    done
+    body=$login_body$body
     # A machine that did not answer the survey: its agents are kept as they were.
     for host in "${down_hosts[@]}"; do
         screen=$(awk -v h="$host" '$1 == h' "$MAILED" 2>/dev/null)
@@ -1332,7 +1375,7 @@ pass() {
     busy_lines=() idle_lines=() idle_agents=() finished_agents=()
     busy_issues=() busy_prs=() busy_fixes=() cand_issues=() cand_prs=() cand_fixes=()
     fix_why=() fix_last=() standing=() held=() worktrees=() paused_host=() down_hosts=()
-    started_on=() nudges=() limited_agents=() needs_input=() to_close=() limited_until=0 now=$(date +%s)
+    started_on=() logged_out=() nudges=() limited_agents=() needs_input=() to_close=() limited_until=0 now=$(date +%s)
     local repo
     for repo in "${REPOS[@]}"; do survey_repo "$repo"; done
 
@@ -1367,6 +1410,7 @@ pass() {
     fi
     end_finished
     make_room
+    check_logins
     sort_limited
     mail_needs_input
     close_idle

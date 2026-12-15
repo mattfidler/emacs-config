@@ -622,7 +622,13 @@ last one mailed (`~/.cache/ai-auto.mailed`).  The agents merely idle are
 listed under them by name only, and never set a mail off; once one has been
 still for `--close-idle` minutes (`AI_AUTO_CLOSE_IDLE`, a day by default)
 without asking anything, it is closed -- paused as idle, its worktree and
-conversation kept, as when memory is short.  `ai-mail` sends it through gmail, as
+conversation kept, as when memory is short.
+
+Each pass also asks `claude auth status` on each machine.  Nothing is started
+on one where claude is not logged in -- an agent there would only stop at
+"Please run /login" -- and you are mailed about it once.  Once it is logged in
+again, the agents whose screen ends in claude's "Not logged in" footer are told
+to carry on (`AI_AUTO_LOGIN_PROMPT`), at most once an hour each.  `ai-mail` sends it through gmail, as
 you, with the app password mu4e uses (`authinfo-pass`); that is only on sys76,
 so dev1's cron mails through sys76, which needs gpg-agent to have the
 passphrase (eight hours from when mu4e last asked for it, `gpg-agent.conf`).
