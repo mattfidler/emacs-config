@@ -614,10 +614,15 @@ the account's, a pass starts nothing and tells nothing to carry on;
 `--status` says when it lifts.  One that has claude's limit menu open ("What
 do you want to do? … Wait for limit to reset") is left at it: it waits on you.
 
-The agents waiting on you -- still for `--idle` minutes, as like as not asking
-you something, or at that menu -- are mailed to you, each with the end of its
-screen and how to join it, whenever one is on the list that was not on the last
-one mailed (`~/.cache/ai-auto.mailed`).  `ai-mail` sends it through gmail, as
+The agents asking you something -- still for `--idle` minutes at a menu
+(claude's questions and permission prompts) or after a reply ending in a
+question mark, or at that limit menu -- are mailed to you, each with the end of
+its screen and how to join it, whenever one is on the list that was not on the
+last one mailed (`~/.cache/ai-auto.mailed`).  The agents merely idle are
+listed under them by name only, and never set a mail off; once one has been
+still for `--close-idle` minutes (`AI_AUTO_CLOSE_IDLE`, a day by default)
+without asking anything, it is closed -- paused as idle, its worktree and
+conversation kept, as when memory is short.  `ai-mail` sends it through gmail, as
 you, with the app password mu4e uses (`authinfo-pass`); that is only on sys76,
 so dev1's cron mails through sys76, which needs gpg-agent to have the
 passphrase (eight hours from when mu4e last asked for it, `gpg-agent.conf`).

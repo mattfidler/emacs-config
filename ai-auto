@@ -53,9 +53,12 @@
 # claude's limit menu open, which waits on you; while the limit is in force
 # -- it is the account's -- a pass starts nothing at all.
 #
-# The agents waiting on you -- idle for --idle minutes, or at the limit menu
-# -- are mailed to you (ai-mail), each with the end of its screen, whenever
-# one is on the list that was not on the last one mailed.
+# The agents asking you something -- idle for --idle minutes at a menu or
+# after a reply ending in a question, or at the limit menu -- are mailed to
+# you (ai-mail), each with the end of its screen, whenever one is on the list
+# that was not on the last one mailed; the ones merely idle are listed under
+# them by name.  Those, idle for --close-idle minutes (a day by default)
+# without asking anything, are closed: paused as idle, as make_room does.
 #
 # An idle agent whose work is finished is ended, each pass, so it gives its
 # memory back: on an issue that is closed or has its pull request, or on a
@@ -116,6 +119,8 @@
 #                      (default 2; 0 for none)
 #       --total        the limits are across all repositories (default: per repository)
 #       --idle MIN     an agent still for MIN minutes is idle (default 30)
+#       --close-idle MIN  close an idle agent not asking you anything once
+#                      still for MIN minutes (default 1440; 0 for never)
 #       --mem PCT      start nothing on a machine once PCT per cent of its
 #                      memory is in use
 #                      (default 75; 100 for no limit)
@@ -143,7 +148,8 @@
 #                        memory (default ~/.cache/ai-auto.paused)
 #   AI_AUTO_LOG          log of what was started (default ~/.cache/ai-auto.log)
 #   AI_AUTO_LIMIT_PROMPT what an agent stopped on the usage limit is told once it lifts
-#   AI_AUTO_MAILED       the agents waiting on you last mailed about
+#   AI_AUTO_CLOSE_IDLE   default for --close-idle
+#   AI_AUTO_MAILED       the agents asking you something last mailed about
 #                        (default ~/.cache/ai-auto.mailed); see ai-mail
 #   AI_AUTO_FIX_ON       what a fix agent is started for, of conflicts, ci and
 #                        changes (default "conflicts ci changes")
@@ -174,7 +180,7 @@ CLAIM_DAYS=${AI_AUTO_CLAIM_DAYS:-14}
 FIX_ON=$(printf '%s\n' ${AI_AUTO_FIX_ON:-conflicts ci changes} | jq -R . | jq -sc .)
 AGENT=claude
 
-idle_limit=${AI_AUTO_IDLE:-30} max_issues=3 max_prs=3 max_fixes=2 per_repo=1 oldest=0 loop=0 interval=15
+idle_limit=${AI_AUTO_IDLE:-30} close_idle=${AI_AUTO_CLOSE_IDLE:-1440} max_issues=3 max_prs=3 max_fixes=2 per_repo=1 oldest=0 loop=0 interval=15
 pop=0 dry=0 status=0 stop=0 mem_limit=${AI_AUTO_MEM:-75}
 here=           # an internal mode: what one ai-auto asks another machine's
 here_args=()
@@ -192,6 +198,7 @@ while [ $# -gt 0 ]; do
         --per-repo)   per_repo=1 ;;
         --idle)       idle_limit=${2:?}; shift ;;
         --mem)        mem_limit=${2:?}; shift ;;
+        --close-idle) close_idle=${2:?}; shift ;;
         --stop)       stop=1 ;;
         --oldest)     oldest=1 ;;
         --loop)       loop=1
@@ -208,7 +215,7 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-case $max_issues$max_prs$max_fixes$interval$idle_limit$mem_limit$CLAIM_DAYS in *[!0-9]*) die "counts and minutes are whole numbers" ;; esac
+case $max_issues$max_prs$max_fixes$interval$idle_limit$close_idle$mem_limit$CLAIM_DAYS in *[!0-9]*) die "counts and minutes are whole numbers" ;; esac
 
 for cmd in gh jq tmux emacsclient; do
     command -v "$cmd" >/dev/null 2>&1 || die "$cmd is not installed"
@@ -906,27 +913,66 @@ sort_limited() {
     done
 }
 
-# Mail you the agents waiting on you -- those still for --idle minutes, as
-# like as not asking you something, and those sort_limited found at claude's
-# limit menu -- each with the end of its screen, which is what it is asking.
-# Only when one is on the list that was not on the last one mailed
-# (AI_AUTO_MAILED), so the same list is not mailed every pass; see ai-mail.
-# That list follows the agents: one no longer waiting drops off it, so it is
-# mailed about again if it comes back; one whose machine did not answer stays
-# as it was.
+# Whether SCREEN, the end of an agent's, shows it asking you something: a
+# menu to choose from (claude's questions and permission prompts: "Esc to
+# cancel", "to navigate"), or a reply -- the lines above the last "✻ ... done"
+# -- whose last line ends in a question mark.  Status 2 when it cannot tell:
+# no menu, and no "✻ ... done" line left on the screen.
+asks_question() {
+    grep -qiE 'esc to cancel|to navigate' <<<"$1" && return 0
+    awk '/^✻ / { seen = 1; q = (last ~ /\?[*`)"\x27]*[[:space:]]*$/) }
+         NF { last = $0 } END { exit !seen ? 2 : !q }' <<<"$1"
+}
+
+# Mail you the agents asking you something -- those still for --idle minutes
+# whose screen asks_question, and those sort_limited found at claude's limit
+# menu -- each with the end of its screen, which is what it is asking, and
+# under them, by name only, the ones merely idle.  Only when an agent asking
+# is on the list that was not on the last one mailed (AI_AUTO_MAILED), so the
+# same list is not mailed every pass, and an idle one never sets it off; see
+# ai-mail.  That list follows the agents: one no longer asking drops off it,
+# so it is mailed about again if it asks again; one whose machine did not
+# answer stays as it was.  The idle ones still for --close-idle minutes are
+# collected in to_close, for close_idle (0 for never), unless their screen
+# cannot tell whether they are asking.
 MAILED=${AI_AUTO_MAILED:-$HOME/.cache/ai-auto.mailed}
+declare -a to_close                            # the idle_agents entries close_idle ends
 mail_needs_input() {
-    local entry idle repo kind n d host what why keys= new=0 body= count=0 screen st
+    local entry idle repo kind n d host what why keys= new=0 body= idle_body= count=0 screen st asks
+    local -A screens
     for entry in "${idle_agents[@]}"; do
         IFS=$'\t' read -r idle repo kind n d host <<<"$entry"
-        needs_input+=("$host"$'\t'"$d"$'\t'"$kind $repo#$n"$'\t'"still for ${idle}m")
+        what="$kind $repo#$n"
+        screen=$(screen_of "$host" "$d" 40); st=$?
+        asks=1
+        [ "$st" = 0 ] && { asks_question "$screen"; asks=$?; }
+        if [ "$asks" = 0 ]; then
+            screens["$host $d"]=$screen
+            needs_input+=("$host"$'\t'"$d"$'\t'"$what"$'\t'"asking you something, still for ${idle}m")
+            continue
+        fi
+        # Ended meanwhile (make_room), or its machine did not answer: then
+        # it is kept on the mailed list as it was.
+        if [ "$st" != 0 ]; then
+            [ "$st" != 3 ] && grep -qxF -- "$host $d" "$MAILED" 2>/dev/null &&
+                keys+="$host $d"$'\n'
+            continue
+        fi
+        if [ "$close_idle" -gt 0 ] && [ "$idle" -ge "$close_idle" ] && [ "$asks" = 1 ]; then
+            to_close+=("$entry")
+            idle_body+="  $what on $(host_name "$host"), idle ${idle}m: closing it  $d"$'\n'
+        else
+            idle_body+="  $what on $(host_name "$host"), idle ${idle}m  $d"$'\n'
+        fi
     done
     for entry in "${needs_input[@]}"; do
         IFS=$'\t' read -r host d what why <<<"$entry"
-        screen=$(screen_of "$host" "$d"); st=$?
+        if [ -n "${screens["$host $d"]+x}" ]; then
+            screen=${screens["$host $d"]} st=0
+        else
+            screen=$(screen_of "$host" "$d" 40); st=$?
+        fi
         if [ "$st" != 0 ]; then
-            # Ended meanwhile (make_room), or its machine did not answer:
-            # then it is kept as it was.
             [ "$st" != 3 ] && grep -qxF -- "$host $d" "$MAILED" 2>/dev/null &&
                 keys+="$host $d"$'\n'
             continue
@@ -941,17 +987,48 @@ $(sed 's/^/  | /' <<<"$screen")
 
 "
     done
+    # A machine that did not answer the survey: its agents are kept as they were.
+    for host in "${down_hosts[@]}"; do
+        screen=$(awk -v h="$host" '$1 == h' "$MAILED" 2>/dev/null)
+        [ -n "$screen" ] && keys+="$screen"$'\n'
+    done
+    [ -n "$idle_body" ] &&
+        body+="Idle, not asking anything$([ "$close_idle" = 0 ] || echo " (closed once still for ${close_idle}m)"):
+$idle_body"
     [ "$dry" = 1 ] && [ "$new" -gt 0 ] &&
-        say "would mail: ai-auto: $count agent(s) waiting on you ($new new)"
+        say "would mail: ai-auto: $count agent(s) asking you something ($new new)"
     [ "$dry" = 1 ] && return 0
     if [ "$new" = 0 ]; then printf '%s' "$keys" >"$MAILED"; return 0; fi
-    local subject="ai-auto: $count agent$([ "$count" = 1 ] || echo s) waiting on you ($new new)"
+    local subject="ai-auto: $count agent$([ "$count" = 1 ] || echo s) asking you something ($new new)"
     if printf '%s' "$body" | ai-mail "$subject"; then
         printf '%s' "$keys" >"$MAILED"
         note "mailed: $subject"
     else
         say "could not mail: $subject" >&2
     fi
+}
+
+# Pause the agent of the idle_agents ENTRY: end it, keeping its worktree and
+# conversation, and list it in $PAUSED as idle, so ai-auto does not resume it
+# (claude-issue / claude-pr pick it back up).  WHY is said in the log.
+pause_idle() {
+    local idle repo kind n d host
+    IFS=$'\t' read -r idle repo kind n d host <<<"$1"
+    end_agent "$d" "$host" || return 1
+    unpause "$repo" "$kind" "$n"
+    printf '%s %s %s %s idle %s\n' "$repo" "$kind" "$n" "$d" "$host" >>"$PAUSED"
+    note "paused $kind $repo#$n in $d on $(host_name "$host"): idle ${idle}m, $2 (not resumed by ai-auto)"
+}
+
+# Close the agents idle for --close-idle minutes without asking you anything
+# (mail_needs_input's to_close), as make_room pauses them.
+close_idle() {
+    local entry idle repo kind n d host
+    for entry in "${to_close[@]}"; do
+        IFS=$'\t' read -r idle repo kind n d host <<<"$entry"
+        if [ "$dry" = 1 ]; then say "would close: $kind $repo#$n in $d on $(host_name "$host"), idle ${idle}m, asking nothing"; continue; fi
+        pause_idle "$entry" "asking nothing"
+    done
 }
 
 # End the idle agents whose work is finished: see the top.
@@ -974,10 +1051,7 @@ make_room() {
         used=$(host_mem "$host") || continue
         [ "$used" -ge "$mem_limit" ] || continue
         if [ "$dry" = 1 ]; then say "would pause: $kind $repo#$n in $d on $(host_name "$host"), idle ${idle}m, memory ${used}%"; continue; fi
-        end_agent "$d" "$host" || continue
-        unpause "$repo" "$kind" "$n"
-        printf '%s %s %s %s idle %s\n' "$repo" "$kind" "$n" "$d" "$host" >>"$PAUSED"
-        note "paused $kind $repo#$n in $d on $(host_name "$host"): idle ${idle}m, memory ${used}% (not resumed by ai-auto)"
+        pause_idle "$idle"$'\t'"$repo"$'\t'"$kind"$'\t'"$n"$'\t'"$d"$'\t'"$host" "memory ${used}%" || continue
         sleep 3
     done < <(printf '%s\n' "${idle_agents[@]}" | sort -t$'\t' -k1,1nr)
 }
@@ -1258,7 +1332,7 @@ pass() {
     busy_lines=() idle_lines=() idle_agents=() finished_agents=()
     busy_issues=() busy_prs=() busy_fixes=() cand_issues=() cand_prs=() cand_fixes=()
     fix_why=() fix_last=() standing=() held=() worktrees=() paused_host=() down_hosts=()
-    started_on=() nudges=() limited_agents=() needs_input=() limited_until=0 now=$(date +%s)
+    started_on=() nudges=() limited_agents=() needs_input=() to_close=() limited_until=0 now=$(date +%s)
     local repo
     for repo in "${REPOS[@]}"; do survey_repo "$repo"; done
 
@@ -1295,6 +1369,7 @@ pass() {
     make_room
     sort_limited
     mail_needs_input
+    close_idle
     # A machine that did not answer may have an agent on any of the
     # candidates: starting nothing beats starting the same work twice.
     if [ ${#down_hosts[@]} -gt 0 ]; then
