@@ -499,7 +499,7 @@ HEAD.  Once the agent's terminal has drawn its prompt and gone quiet for
 is working on the issue, stopping if anyone is, and claim it -- assigning itself
 and commenting that it is starting on it, so it is clear who has it -- then fix
 the issue, committing and pushing often (keeping up with `origin/main` is left to another agent),
-then have an independent reviewer -- codex, then agy, then kilo, then Claude Fable,
+then have an independent reviewer -- codex, then agy, then kilo, then Claude Opus,
 whichever still has credits (see below, and `ai-reviewer`) -- go over it until
 it comes back clean, leaving any finding another open pull request already fixes
 to that one, and open the pull request.  `C-u` first lets you edit what it is asked.  Asking again for an issue
@@ -517,7 +517,7 @@ pull request commands work the same way, with `AI_PR_PROMPT`.
 
 Emacs and the scripts pick the reviewer the same way, through `ai-ask` (Emacs
 runs it in an interactive bash, so it sees `~/.bashrc`'s variables): `codex`, then `agy`, then `kilo`, then
-Claude Fable (`AI_REVIEWERS` to change the order), skipping the agent doing the work
+Claude Opus (`AI_REVIEWERS` to change the order), skipping the agent doing the work
 and any reviewer that is out of credits.  Mark one out with the date its
 credits come back, set at startup (`~/.bashrc`), and it lapses by itself:
 
@@ -525,7 +525,7 @@ credits come back, set at startup (`~/.bashrc`), and it lapses by itself:
 export AI_AGY_OUT_UNTIL=2026-11-01     # agy is skipped until 1 November
 export AI_CODEX_OUT_UNTIL=2026-11-05
 export AI_KILO_OUT_UNTIL=
-export AI_FABLE_OUT_UNTIL=
+export AI_OPUS_OUT_UNTIL=
 ```
 
 With every one out, the one back soonest is named anyway; `AI_REVIEWER` names

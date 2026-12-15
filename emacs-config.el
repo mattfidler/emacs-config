@@ -3021,14 +3021,14 @@ already living there."
   "The one agent to name as independent reviewer, or nil for the chain.
 
 nil, the default, leaves the choice to ai-ask, the same as on the shell:
-codex, then agy, then kilo, then Claude Fable (AI_REVIEWERS to change
+codex, then agy, then kilo, then Claude Opus (AI_REVIEWERS to change
 the order), less the agent doing the work and any reviewer whose credits
 have run out.  One that has run out is marked by AI_AGY_OUT_UNTIL,
-AI_CODEX_OUT_UNTIL, AI_KILO_OUT_UNTIL or AI_FABLE_OUT_UNTIL in ~/.bashrc:
+AI_CODEX_OUT_UNTIL, AI_KILO_OUT_UNTIL or AI_OPUS_OUT_UNTIL in ~/.bashrc:
 the date its
 credits come back.  A string here is passed on as AI_REVIEWER and named
 outright."
-  :type '(choice (const :tag "codex, agy, kilo, then Fable, by credits" nil)
+  :type '(choice (const :tag "codex, agy, kilo, then Opus, by credits" nil)
                  string)
   :group 'tools)
 
