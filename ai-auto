@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# ai-auto -- keep a fixed number of agents fixing issues, reviewing pull
+# ai-auto -- keep the machines busy with agents fixing issues, reviewing pull
 # requests, and fixing what is left wrong with reviewed ones, starting each one
 # in Emacs through `claude-issue' / `claude-pr' / `ai-fix-prompt'.
 #
 # Each pass counts the agents still at work, across the repositories in
-# AI_AUTO_REPOS (nlmixr2est, rxode2 and rxode2lincmt by default), and starts new ones until
-# there are up to --fixes of them fixing reviewed pull requests, up to --prs
-# reviewing pull requests, and up to --issues on issues -- in that order, so
-# pull requests near the end of the line are got through before more are
-# opened.  Run it once, from cron or a systemd timer, or leave it running with
-# --loop.
+# AI_AUTO_REPOS (nlmixr2est, rxode2 and rxode2lincmt by default), and starts new
+# ones for as long as a machine has room for them -- memory under --mem, and
+# memory and CPU to spare (host_room) -- taking turns: a fix of a reviewed pull
+# request, then a review, then an issue, from each repository in turn, so pull
+# requests near the end of the line go first without holding the rest back.
+# --fixes, --prs and --issues cap each, should you want them to.  Run it once,
+# from cron or a systemd timer, or leave it running with --loop.
 #
 # An issue agent is at work while its tmux session (an Emacs claude buffer) is
 # alive in ~/src/<repo>-issue<N> and the issue is still open with no pull
@@ -113,16 +114,18 @@
 # start the job over.  One that has finished meanwhile is dropped.
 #
 # Usage: ai-auto [options]
-#   -i, --issues N     issue agents to keep at work (default 3)
-#   -p, --prs N        pull request agents to keep at work (default 3)
-#   -f, --fixes N      fix agents to keep at work on reviewed pull requests
-#                      (default 2; 0 for none)
-#       --total        the limits are across all repositories (default: per repository)
+#   -i, --issues N     at most N issue agents at work (default: no cap, only
+#                      the machines' room; see --mem)
+#   -p, --prs N        at most N pull request agents at work (default: no cap)
+#   -f, --fixes N      at most N fix agents at work on reviewed pull requests
+#                      (default: no cap; 0 for none)
+#       --total        the caps are across all repositories (default: per repository)
 #       --idle MIN     an agent still for MIN minutes is idle (default 30)
 #       --close-idle MIN  close an idle agent not asking you anything once
 #                      still for MIN minutes (default 1440; 0 for never)
 #       --mem PCT      start nothing on a machine once PCT per cent of its
-#                      memory is in use
+#                      memory is in use, counting AI_AUTO_AGENT_MEM per cent
+#                      for each agent started there this pass
 #                      (default 75; 100 for no limit)
 #       --stop         end the agents ai-auto started, to resume later; start
 #                      nothing
@@ -167,6 +170,13 @@
 #                        pull request back from review (default 14)
 #   AI_AUTO_START_COST   how much less free a machine counts for each agent
 #                        started on it this pass (default 5)
+#   AI_AUTO_AGENT_MEM    per cent of a machine's memory each agent started on it
+#                        this pass is counted as using, before it has grown to
+#                        its size (default 3)
+#   AI_AUTO_MIN_FREE     start nothing on a machine with less free, the lesser
+#                        of its free memory and CPU, in per cent (default 10)
+#   AI_AUTO_BURST        start at most this many agents on a machine in a pass
+#                        (default 6)
 #
 # Needs: the Emacs daemon (emacsclient), gh, jq, tmux, and ai-ask on PATH --
 # on every machine, with ssh between them that asks no password.
@@ -186,7 +196,7 @@ CLAIM_DAYS=${AI_AUTO_CLAIM_DAYS:-14}
 FIX_ON=$(printf '%s\n' ${AI_AUTO_FIX_ON:-conflicts ci changes} | jq -R . | jq -sc .)
 AGENT=claude
 
-idle_limit=${AI_AUTO_IDLE:-30} close_idle=${AI_AUTO_CLOSE_IDLE:-1440} max_issues=3 max_prs=3 max_fixes=2 per_repo=1 oldest=0 loop=0 interval=15
+idle_limit=${AI_AUTO_IDLE:-30} close_idle=${AI_AUTO_CLOSE_IDLE:-1440} max_issues= max_prs= max_fixes= per_repo=1 oldest=0 loop=0 interval=15
 pop=0 dry=0 status=0 stop=0 mem_limit=${AI_AUTO_MEM:-75}
 here=           # an internal mode: what one ai-auto asks another machine's
 here_args=()
@@ -531,30 +541,50 @@ host_mem() {
     read -r used _ < <(ai_ask_free "$1") && printf '%s' "$used"
 }
 
+# Whether HOST has room for one more agent, by its resources: printed as
+# "MEM WHY", MEM being the per cent of its memory in use, counting
+# AI_AUTO_AGENT_MEM (3) per cent more for each agent started there this pass --
+# an agent takes a while to grow to its full size -- and its free, the lesser
+# of its free memory and CPU (ai_ask_free_here), less AI_AUTO_START_COST (5)
+# for each.  Status 3, with WHY, when it has none: MEM at or over --mem, less
+# than AI_AUTO_MIN_FREE (10) free, or AI_AUTO_BURST (6) agents started there
+# this pass already, so that a pass does not start every one at once; status
+# 1 when it does not answer.  On success, the free is printed as WHY.
+host_room() {
+    local host=$1 u score k=${started_on[$1]:-0}
+    read -r u score < <(ai_ask_free "$host") && [ -n "$score" ] || return 1
+    u=$(( u + k * ${AI_AUTO_AGENT_MEM:-3} ))
+    score=$(( score - k * ${AI_AUTO_START_COST:-5} ))
+    if [ "$u" -ge "$mem_limit" ]; then
+        printf '%s memory %s%% in use, at or over --mem %s%%\n' "$u" "$u" "$mem_limit"; return 3
+    elif [ "$score" -lt "${AI_AUTO_MIN_FREE:-10}" ]; then
+        printf '%s only %s%% free, of memory or CPU\n' "$u" "$score"; return 3
+    elif [ "$k" -ge "${AI_AUTO_BURST:-6}" ]; then
+        printf '%s %s agents started there this pass already\n' "$u" "$k"; return 3
+    fi
+    printf '%s %s\n' "$u" "$score"
+}
+
 # Where to start KIND NUMBER of REPO, as "host mem_used": where its worktree
-# already is, where it was paused, or else the machine with the most free (see
-# ai_ask_free_here).  An agent takes a while to grow to its full size, so each
-# one started on a machine this pass counts against it AI_AUTO_START_COST
-# points (5), or a pass would put every one on the same machine.  Fails when
-# the machine cannot be reached, and with status 3 when the machine with the
-# most free is over --mem -- every one is, that is.
+# already is, where it was paused, or else the machine with the most free that
+# has room (host_room).  Fails when the machine cannot be reached; status 3,
+# with "host mem why", when it has no room -- or, with nothing, when no machine
+# has.
 place() {
-    local repo=$1 kind=$2 n=$3 hw host used
+    local repo=$1 kind=$2 n=$3 hw host used room
     [ "$kind" = fix ] && kind=pr
     if hw=$(wt_find "$repo" "$kind" "$n"); then
         host=${hw%%$'\t'*}
     elif [ -n "${paused_host[$repo#$2#$n]-}" ]; then
         host=${paused_host[$repo#$2#$n]}
     else
-        # Only a machine with memory to spare is a choice.  Status 3 when
-        # none has: the pass is full.
         local h u score best_score= answered=0
         while IFS= read -r h; do
             [[ " ${down_hosts[*]} ${logged_out[*]} ${emacs_stuck[*]} " == *" $h "* ]] && continue
-            read -r u score < <(ai_ask_free "$h") && [ -n "$score" ] || continue
+            room=$(host_room "$h")
+            case $? in 0) ;; 3) answered=1; continue ;; *) continue ;; esac
             answered=1
-            [ "$u" -lt "$mem_limit" ] || continue
-            score=$(( score - ${started_on[$h]:-0} * ${AI_AUTO_START_COST:-5} ))
+            read -r u score <<<"$room"
             if [ -z "$best_score" ] || [ "$score" -gt "$best_score" ]; then
                 host=$h used=$u best_score=$score
             fi
@@ -564,8 +594,12 @@ place() {
         return 1
     fi
     [[ " ${down_hosts[*]} ${logged_out[*]} ${emacs_stuck[*]} " == *" $host "* ]] && return 1
-    used=$(host_mem "$host") || return 1
-    printf '%s %s\n' "$host" "$used"
+    room=$(host_room "$host")
+    case $? in
+        0) printf '%s %s\n' "$host" "${room%% *}" ;;
+        3) printf '%s %s\n' "$host" "$room"; return 3 ;;
+        *) return 1 ;;
+    esac
 }
 
 # Note the agent of KIND on REPO#N in DIR on HOST, still for IDLE minutes, as
@@ -1309,18 +1343,20 @@ start() {
     case $kind in issue) fn=claude-issue ;; pr) fn=claude-pr ;; fix) fn=claude-fix ;; esac
     [ "$kind" = fix ] && why=${fix_why[$repo#$number]-}
     local where
+    local full_why
     where=$(place "$repo" "$kind" "$number")
     case $? in
         0) read -r host used <<<"$where" ;;
-        3) say "no machine has memory to spare (--mem $mem_limit%): not starting $fn $repo#$number"
+        3) if [ -n "$where" ]; then
+               read -r host used full_why <<<"$where"
+               say "no room on $(host_name "$host") ($full_why), where it is: not starting $fn $repo#$number"
+           else
+               say "no machine has room: not starting $fn $repo#$number"
+           fi
            return 3 ;;
         *) say "cannot start $fn $repo#$number: its machine did not answer"
            return 1 ;;
     esac
-    if [ "$used" -ge "$mem_limit" ]; then
-        say "memory ${used}% in use on $(host_name "$host"), at or over $mem_limit%: not starting $fn $repo#$number"
-        return 3
-    fi
     started_on[$host]=$(( ${started_on[$host]:-0} + 1 ))
     if [ "$dry" = 1 ]; then
         say "would start: $fn $repo#$number on $(host_name "$host") (memory ${used}%)"
@@ -1356,53 +1392,63 @@ start() {
     return 1
 }
 
-# Fill free SLOTS of KIND from the candidate lists, alternating repositories.
+# Start agents, as long as a machine has room for them (host_room): taking
+# turns, a fix, then a review, then an issue, from each repository in turn,
+# so that none waits on all of another's -- fixing what is reviewed first, as
+# nearest the end of the line.  -f, -p and -i cap how many of each are at
+# work, per repository or in all (--total); by default nothing does but the
+# machines' resources.  A failure moves its queue on to the next; no machine
+# with room stops the pass, but one that had to go where its worktree is
+# only passes that one over.
 fill() {
-    local kind=$1 max=$2
-    local -n cands=$3 busy=$4
-    local repo total=0 free got progress
     [ "$full" = 0 ] || return 0
-    local -A queue left
-    for repo in "${REPOS[@]}"; do
-        queue[$repo]=$(printf '%s\n' "${cands[$repo]-}" | cut -f1 | sed '/^$/d')
-        total=$(( total + ${busy[$repo]:-0} ))
+    local kind repo got progress key
+    local -A queue left total
+    for kind in fix pr issue; do
+        local max
+        case $kind in
+            fix)   max=$max_fixes;  local -n cands=cand_fixes busy=busy_fixes ;;
+            pr)    max=$max_prs;    local -n cands=cand_prs busy=busy_prs ;;
+            issue) max=$max_issues; local -n cands=cand_issues busy=busy_issues ;;
+        esac
+        total[$kind]=$max
+        for repo in "${REPOS[@]}"; do
+            key=$kind#$repo
+            queue[$key]=$(printf '%s\n' "${cands[$repo]-}" | cut -f1 | sed '/^$/d')
+            if [ -z "$max" ]; then left[$key]=-1
+            elif [ "$per_repo" = 1 ]; then left[$key]=$(( max - ${busy[$repo]:-0} ))
+            else total[$kind]=$(( ${total[$kind]} - ${busy[$repo]:-0} )); left[$key]=-1
+            fi
+        done
+        unset -n cands busy
     done
-    if [ "$per_repo" = 1 ]; then
-        for repo in "${REPOS[@]}"; do left[$repo]=$(( max - ${busy[$repo]:-0} )); done
-    else
-        free=$(( max - total ))
-    fi
     progress=1
     while [ "$progress" = 1 ]; do
         progress=0
-        for repo in "${REPOS[@]}"; do
-            if [ "$per_repo" = 1 ]; then
-                [ "${left[$repo]}" -gt 0 ] || continue
-            else
-                [ "$free" -gt 0 ] || break 2
-            fi
-            got=$(head -n1 <<<"${queue[$repo]}")
-            [ -n "$got" ] || continue
-            queue[$repo]=$(tail -n +2 <<<"${queue[$repo]}")
-            # A failure still moves the queue on, so the next one is tried.
-            # The machine it would go on being short of memory stops the pass
-            # when that was the freest one there is; when it had to go there,
-            # where its worktree is, the next is tried.
-            progress=1
-            start "$repo" "$kind" "$got"
-            case $? in
-                0) ;;
-                3) if ! wt_find "$repo" "${kind/fix/pr}" "$got" >/dev/null &&
-                      [ -z "${paused_host[$repo#$kind#$got]-}" ]; then
-                       say "starting nothing more: no machine has memory to spare"
-                       full=1
-                       break 2
-                   fi
-                   continue ;;
-                *) continue ;;
-            esac
-            if [ "$per_repo" = 1 ]; then left[$repo]=$(( left[$repo] - 1 ))
-            else free=$(( free - 1 )); fi
+        for kind in fix pr issue; do
+            for repo in "${REPOS[@]}"; do
+                key=$kind#$repo
+                [ "${left[$key]}" != 0 ] || continue
+                [ "$per_repo" = 1 ] || [ -z "${total[$kind]}" ] || [ "${total[$kind]}" -gt 0 ] || continue
+                got=$(head -n1 <<<"${queue[$key]}")
+                [ -n "$got" ] || continue
+                queue[$key]=$(tail -n +2 <<<"${queue[$key]}")
+                progress=1
+                start "$repo" "$kind" "$got"
+                case $? in
+                    0) ;;
+                    3) if ! wt_find "$repo" "${kind/fix/pr}" "$got" >/dev/null &&
+                          [ -z "${paused_host[$repo#$kind#$got]-}" ]; then
+                           say "starting nothing more: no machine has room"
+                           full=1
+                           return 0
+                       fi
+                       continue ;;
+                    *) continue ;;
+                esac
+                [ "${left[$key]}" -gt 0 ] && left[$key]=$(( left[$key] - 1 ))
+                [ "$per_repo" = 1 ] || [ -z "${total[$kind]}" ] || total[$kind]=$(( ${total[$kind]} - 1 ))
+            done
         done
     done
 }
@@ -1421,7 +1467,11 @@ pass() {
         for repo in "${REPOS[@]}"; do
             [ -n "${standing[$repo]-}" ] && say "  $repo: ${standing[$repo]}"
         done
-        say "At work (${max_fixes} fix / ${max_prs} pr / ${max_issues} issue slots$([ "$per_repo" = 1 ] && echo ' per repo')):"
+        if [ -n "$max_fixes$max_prs$max_issues" ]; then
+            say "At work (at most ${max_fixes:-any} fix / ${max_prs:-any} pr / ${max_issues:-any} issue$([ "$per_repo" = 1 ] && echo ' per repo'); else as the machines have room):"
+        else
+            say "At work (as many as the machines have room for):"
+        fi
         [ ${#busy_lines[@]} -gt 0 ] && printf '  %s\n' "${busy_lines[@]}" || say "  none"
         local host used
         while IFS= read -r host; do
@@ -1466,9 +1516,7 @@ pass() {
     nudge_limited
     # Nearest the end of the line first: fixing what is reviewed, then
     # reviewing, and only then opening more pull requests from issues.
-    fill fix "$max_fixes" cand_fixes busy_fixes
-    fill pr "$max_prs" cand_prs busy_prs
-    fill issue "$max_issues" cand_issues busy_issues
+    fill
 }
 
 case $here in

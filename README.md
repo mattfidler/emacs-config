@@ -146,7 +146,7 @@ and `ai-idle`, look after the agents once they are running.
 | `ai-pr` | `~/.local/bin/{claude,antigravity,copilot,opencode,kilo,codex}-pr` | checks a pull request out into a worktree of its own and starts an agent in it |
 | `ai-issue` | `~/.local/bin/{claude,antigravity,copilot,opencode,kilo,codex}-issue` | cuts a worktree for an issue, starts an agent in it and asks it to fix the issue through to a pull request |
 | `ai-ask` | `~/.local/bin/ai-ask` | sourced by `ai-pr` and `ai-issue`: the session name, the not-yet-started list, what the other machines already have, and typing the request in once the agent is waiting |
-| `ai-auto` | `~/.local/bin/ai-auto` | keeps up to two claude agents fixing reviewed pull requests, three reviewing pull requests and three fixing issues in each of nlmixr2est, rxode2 and rxode2lincmt, starting new ones in Emacs as others finish, ending finished ones and pausing idle ones when memory is short |
+| `ai-auto` | `~/.local/bin/ai-auto` | keeps both machines busy with claude agents fixing reviewed pull requests, reviewing pull requests and fixing issues in nlmixr2est, rxode2 and rxode2lincmt, as many as their memory and CPU have room for, starting new ones in Emacs as others finish, ending finished ones and pausing idle ones when memory is short |
 | `claude-review` | `~/.local/bin/claude-review` | starts claude reviewing the unclaimed pull requests of rxode2 and nlmixr2est, each on the machine with the most free |
 | `claude-resume` | `~/.local/bin/claude-resume` | picks back up the issues whose agent was ended before it opened a pull request, on the machine their work is on |
 | `ai-mail` | `~/.local/bin/ai-mail` | mails you a subject and body through gmail, from whichever machine can read the app password; `ai-auto` mails the agents waiting on you with it |
@@ -556,12 +556,19 @@ name used everywhere else here, because it is the one the CLI spells its own
 
 `ai-auto` runs `claude-issue` and `claude-pr` for you.  Each pass counts the
 claude agents at work in each repository of `AI_AUTO_REPOS` (nlmixr2est,
-rxode2 and rxode2lincmt) and starts new ones, through `emacsclient`, until there are up to three
-on issues and three on pull requests in each (`-i`, `-p`; `--total` for one
-limit across them all).  `ai-auto --loop` makes a pass every fifteen minutes;
+rxode2 and rxode2lincmt) and starts new ones, through `emacsclient`, for as long
+as a machine has room: its memory in use under 75% (`--mem`), counting 3% more
+for each agent started there that pass, since a new one takes a while to grow
+(`AI_AUTO_AGENT_MEM`); at least 10% of its memory and CPU free
+(`AI_AUTO_MIN_FREE`); and no more than 6 started on it that pass
+(`AI_AUTO_BURST`), so a pass does not set every build going at once.  Each goes
+on the machine with the most free, unless its worktree is already on one.
+There is no fixed number at work; `-i`, `-p` and `-f` cap the issue, review
+and fix agents, should you want that (`--total` for one cap across the
+repositories).  `ai-auto --loop` makes a pass every fifteen minutes;
 `ai-auto --status` says what is at work and what is next, and starts nothing.
 
-A third kind of agent, up to two in each (`-f`, `--fixes`; `0` for none), is
+A third kind of agent (`-f 0` for none) is
 the "other agent" `ai-issue-prompt` and `ai-pr-prompt` leave keeping up with
 the trunk and CI to.  It is started on a pull request you have reviewed since
 its last commit that still has something wrong with it: merge conflicts with
@@ -572,9 +579,9 @@ finished and idle, is asked to go on to it with the review still in its
 conversation -- and, like a review agent, it is done once you have a review of
 the pull request newer than its last commit.  None is started twice for the
 same last commit and the same things wrong (`~/.cache/ai-auto.fixed`), so one
-that could not be fixed waits for something to change.  Slots are filled
-fixes first, then reviews, then issues, so pull requests near the end of the
-line are got through before more are opened.  `--status` also counts each
+that could not be fixed waits for something to change.  The starts take turns:
+a fix, then a review, then an issue, from each repository in turn, so pull
+requests near the end of the line go first without holding the rest back.  `--status` also counts each
 repository's open pull requests by where they stand: draft, to review, to fix
 (by what is wrong), and reviewed and clean.
 
@@ -582,7 +589,7 @@ An issue's agent is done once a pull request for it -- from `issue-<N>` or any
 `issue-<N>-part<K>` -- is on GitHub, and a pull request's once you have a review
 of it newer than its last commit; that is where `ai-issue-prompt` and
 `ai-pr-prompt` end.  An agent still for 30 minutes (`--idle`, `AI_AUTO_IDLE`)
-holds no slot either: it has stopped, most likely on a question for you, and
+is not counted as at work either: it has stopped, most likely on a question for you, and
 another is started beside it.  `ai-idle` lists those.  An idle agent whose work
 is finished -- its issue closed or its pull request up, or its pull request
 closed, merged, or reviewed with nothing left to fix -- is ended each pass, to
