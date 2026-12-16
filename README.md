@@ -624,6 +624,12 @@ still for `--close-idle` minutes (`AI_AUTO_CLOSE_IDLE`, a day by default)
 without asking anything, it is closed -- paused as idle, its worktree and
 conversation kept, as when memory is short.
 
+`ai-auto` runs on dev1 (`AI_AUTO_HOME`), where its cron is and where it keeps
+its state -- what it paused, mailed and skipped, under `~/.cache/ai-auto.*` --
+and its one-pass-at-a-time lock.  Typed on sys76, it hands itself to dev1 over
+ssh, options and all, so the two machines never start the same work twice;
+`AI_AUTO_HOME=` runs it where it is.
+
 Each pass also asks `claude auth status` on each machine.  Nothing is started
 on one where claude is not logged in -- an agent there would only stop at
 "Please run /login" -- and you are mailed about it once.  Once it is logged in

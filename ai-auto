@@ -157,6 +157,9 @@
 #                        changes (default "conflicts ci changes")
 #   AI_AUTO_FIXED        the fixes started, so none is started twice for the
 #                        same commit (default ~/.cache/ai-auto.fixed)
+#   AI_AUTO_HOME         the machine ai-auto runs on, keeping its state there: run
+#                        on any other, it runs itself there over ssh
+#                        (default 192.168.1.7, dev1; empty to run anywhere)
 #   AI_HOSTS             the machines the agents are shared between (see ai-ask)
 #   AI_HOST_NAMES        what to call them, "host=name ..."
 #                        (default "192.168.1.193=sys76 192.168.1.7=dev1")
@@ -171,6 +174,7 @@
 set -uo pipefail
 
 PROG=${0##*/}
+args=("$@")
 SRC=${AI_AUTO_SRC:-$HOME/src}
 read -r -a REPOS <<<"${AI_AUTO_REPOS:-nlmixr2est rxode2 rxode2lincmt}"
 SKIP_WORDS=${AI_AUTO_SKIP_WORDS:-'triage|tracking|tracker|todo|to-do|roadmap|epic|\bmeta\b|umbrella|checklist|overview'}
@@ -225,6 +229,16 @@ done
 ask=$(command -v ai-ask) || die "ai-ask is not on PATH (run install-scripts in emacs-config)"
 # shellcheck source=/dev/null
 . "$ask"
+
+# Run on AI_AUTO_HOME, where the cron is and the state (~/.cache/ai-auto.*)
+# and the one-pass-at-a-time lock are: run on another machine, it hands
+# itself over, with its options, so the two never start the same work twice.
+HOME_HOST=${AI_AUTO_HOME-192.168.1.7}
+if [ -z "$here" ] && [ -n "$HOME_HOST" ] && ! ai_ask_host_here "$HOME_HOST"; then
+    say "running on $(ai_ask_host_name "$HOME_HOST"), where ai-auto keeps its state (AI_AUTO_HOME= to run here)" >&2
+    exec ssh $([ -t 0 ] && [ -t 1 ] && echo -t) -o BatchMode=yes -o ConnectTimeout=5 "$HOME_HOST" \
+         "export PATH=\$HOME/.local/bin:\$PATH; ai-auto $(printf '%q ' "${args[@]}")"
+fi
 mkdir -p -- "$(dirname -- "$LOG")"
 
 [ -n "$here" ] || me=$(gh api user --jq .login 2>/dev/null) || die "gh is not logged in"
