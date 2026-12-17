@@ -61,6 +61,12 @@
 # them by name.  Those, idle for --close-idle minutes (a day by default)
 # without asking anything, are closed: paused as idle, as make_room does.
 #
+# An idle issue agent asking whether to close its issue -- or saying that is
+# all that is left -- is not mailed about but told to close it, with a comment
+# giving its reasons and evidence (AI_AUTO_CLOSE_PROMPT); the next pass, the
+# issue closed, ends it.  The issue prompt asks the same of it, so it should
+# seldom need telling.
+#
 # An idle agent whose work is finished is ended, each pass, so it gives its
 # memory back: on an issue that is closed or has its pull request, or on a
 # pull request that is closed, merged, or reviewed with nothing left to fix.
@@ -151,6 +157,8 @@
 #                        memory (default ~/.cache/ai-auto.paused)
 #   AI_AUTO_LOG          log of what was started (default ~/.cache/ai-auto.log)
 #   AI_AUTO_LIMIT_PROMPT what an agent stopped on the usage limit is told once it lifts
+#   AI_AUTO_CLOSE_PROMPT what an issue agent asking whether to close its issue is
+#                        told (%n is the issue)
 #   AI_AUTO_LOGIN_PROMPT what an agent stopped at claude's "Please run /login" is
 #                        told once claude is logged in again
 #   AI_AUTO_CLOSE_IDLE   default for --close-idle
@@ -1012,6 +1020,47 @@ asks_question() {
          NF { last = $0 } END { exit !seen ? 2 : !q }' <<<"$1"
 }
 
+# Whether SCREEN, an idle issue agent's, has it asking or saying to close the
+# issue: "Should I close issue #N ...?", "What's left is to comment on the
+# issue and close it.", a menu's "Comment and close".  In a menu, anywhere on
+# the screen; else only in its last reply, from its last "●" to the "✻ ...
+# done" under it.  Not "Esc to close", nor what it has closed already.
+asks_to_close() {
+    local text=$1
+    if ! grep -qiE 'esc to cancel|to navigate' <<<"$text"; then
+        text=$(awk '/^●/ { r = "" } { r = r $0 "\n" } /^✻ / { last = r; r = "" }
+                    END { printf "%s", last }' <<<"$text")
+    fi
+    grep -viE 'esc to close|is (now )?closed|have closed|I closed' <<<"$text" |
+        grep -qiE '\b(close|closing)\b'
+}
+
+# Tell the issue agents asking whether to close their issue to close it:
+# with a comment giving their reasons and evidence, and then stop -- the next
+# pass ends them, the issue being closed.  At a menu, Escape leaves it first,
+# so what is typed goes to the prompt.  One told already is not told again
+# for an hour (AI_AUTO_NUDGED).
+CLOSE_PROMPT=${AI_AUTO_CLOSE_PROMPT:-"Yes: close issue #%n now, with a comment giving your reasons and the evidence (gh issue close %n --comment ...), and stop there."}
+answer_close() {
+    local entry host d repo n menu session prompt
+    for entry in "${close_asks[@]}"; do
+        IFS=$'\t' read -r host d repo n menu <<<"$entry"
+        [ -f "$NUDGED" ] && awk -v h="$host" -v d="$d" -v since=$(( now - 3600 )) '
+            $1 >= since && $2 == h && $3 == d { f = 1 } END { exit !f }' "$NUDGED" && continue
+        if [ "$dry" = 1 ]; then say "would tell to close its issue: issue $repo#$n in $d on $(host_name "$host")"; continue; fi
+        session=$(ai_ask_session "$d")
+        prompt=${CLOSE_PROMPT//%n/$n}
+        if [ "$menu" = 1 ]; then
+            ai_ask_on "$host" 15 "tmux -L $(printf '%q' "$AGENT") send-keys -t $(printf '%q' "=$session:") Escape; sleep 2" \
+                      >/dev/null 2>&1 </dev/null
+        fi
+        ai_ask_on "$host" 30 ". \"\$(command -v ai-ask)\" && ai_ask_when_ready $(printf '%q ' "$AGENT" "$session" "$prompt" "closing")" \
+                 >/dev/null 2>&1 </dev/null &&
+            printf '%s %s %s\n' "$now" "$host" "$d" >>"$NUDGED" &&
+            note "told issue $repo#$n in $d on $(host_name "$host") to close its issue, as it asked"
+    done
+}
+
 # Mail you the agents asking you something -- those still for --idle minutes
 # whose screen asks_question, and those sort_limited found at claude's limit
 # menu -- each with the end of its screen, which is what it is asking, and
@@ -1025,6 +1074,7 @@ asks_question() {
 # cannot tell whether they are asking.
 MAILED=${AI_AUTO_MAILED:-$HOME/.cache/ai-auto.mailed}
 declare -a to_close                            # the idle_agents entries close_idle ends
+declare -a close_asks                          # host<TAB>dir<TAB>repo<TAB>n<TAB>menu: asking whether to close its issue
 mail_needs_input() {
     local entry idle repo kind n d host what why keys= new=0 body= idle_body= count=0 screen st asks
     local -A screens
@@ -1034,6 +1084,13 @@ mail_needs_input() {
         screen=$(screen_of "$host" "$d" 40); st=$?
         asks=1
         [ "$st" = 0 ] && { asks_question "$screen"; asks=$?; }
+        # An issue agent asking whether to close its issue, or saying that is
+        # what is left, is told to, with its reasons (answer_close), rather
+        # than mailed about.
+        if [ "$st" = 0 ] && [ "$asks" != 2 ] && [ "$kind" = issue ] && asks_to_close "$screen"; then
+            close_asks+=("$host"$'\t'"$d"$'\t'"$repo"$'\t'"$n"$'\t'"$(grep -qiE 'esc to cancel|to navigate' <<<"$screen" && echo 1 || echo 0)")
+            continue
+        fi
         if [ "$asks" = 0 ]; then
             screens["$host $d"]=$screen
             needs_input+=("$host"$'\t'"$d"$'\t'"$what"$'\t'"asking you something, still for ${idle}m")
@@ -1458,7 +1515,7 @@ pass() {
     busy_lines=() idle_lines=() idle_agents=() finished_agents=()
     busy_issues=() busy_prs=() busy_fixes=() cand_issues=() cand_prs=() cand_fixes=()
     fix_why=() fix_last=() standing=() held=() worktrees=() paused_host=() down_hosts=()
-    started_on=() logged_out=() emacs_stuck=() nudges=() limited_agents=() needs_input=() to_close=() limited_until=0 now=$(date +%s)
+    started_on=() logged_out=() emacs_stuck=() nudges=() limited_agents=() needs_input=() to_close=() close_asks=() limited_until=0 now=$(date +%s)
     local repo
     for repo in "${REPOS[@]}"; do survey_repo "$repo"; done
 
@@ -1500,6 +1557,7 @@ pass() {
     check_logins
     sort_limited
     mail_needs_input
+    answer_close
     close_idle
     # A machine that did not answer may have an agent on any of the
     # candidates: starting nothing beats starting the same work twice.

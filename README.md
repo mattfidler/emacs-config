@@ -637,6 +637,16 @@ and its one-pass-at-a-time lock.  Typed on sys76, it hands itself to dev1 over
 ssh, options and all, so the two machines never start the same work twice;
 `AI_AUTO_HOME=` runs it where it is.
 
+An issue agent that finds its issue needs no change -- already fixed, a
+duplicate, not a bug, not worth doing -- closes it itself, with a comment giving
+its reasons and evidence, as `ai-issue-prompt` now asks.  One that stops to ask
+you whether to close it anyway, or says that is all that is left, is not
+mailed about: `ai-auto` tells it to close the issue, with its reasons
+(`AI_AUTO_CLOSE_PROMPT`), and the next pass, the issue closed, ends it.  For
+claude's auto mode to let them, `~/.claude/settings.json` needs
+`"Bash(gh issue close:*)"` and `"Bash(gh issue comment:*)"` in
+`permissions.allow`.
+
 Each pass also asks `claude auth status` on each machine.  Nothing is started
 on one where claude is not logged in -- an agent there would only stop at
 "Please run /login" -- and you are mailed about it once.  Once it is logged in
