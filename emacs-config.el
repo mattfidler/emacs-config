@@ -3288,11 +3288,24 @@ interactive spec, as `ai-gh--read-args' does the work of."
   (or (car (ai-ask--call "ai_ask_issue_target" (directory-file-name root)))
       (user-error "Cannot tell what the trunk of %s is" root)))
 
+(defun ai-issue--ci-prompt (number)
+  "What an agent on issue NUMBER is asked when it is a CI tier issue, or nil.
+
+A CI tier issue -- the one GitHub Actions opens when a CI tier fails on
+the trunk, and comments on with each failing run after -- is not fixed
+as one issue, but sorted: each failing run's failures into their causes,
+each cause into an issue of its own.  See ai_ask_issue_ci_prompt in
+ai-ask, which says what it is asked."
+  (car (ai-ask--call "ai_ask_issue_ci_prompt"
+                     (directory-file-name (ai-pr--root)) number)))
+
 (defun ai-issue--prompt (agent number)
-  "`ai-issue-prompt' for AGENT on issue NUMBER."
-  (format-spec ai-issue-prompt
-               `((?i . ,number) (?r . ,(ai-ask--reviewer agent))
-                 (?t . ,(ai-issue--target (ai-pr--root))))))
+  "`ai-issue-prompt' for AGENT on issue NUMBER.
+On a CI tier issue, what `ai-issue--ci-prompt' says instead."
+  (or (ai-issue--ci-prompt number)
+      (format-spec ai-issue-prompt
+                   `((?i . ,number) (?r . ,(ai-ask--reviewer agent))
+                     (?t . ,(ai-issue--target (ai-pr--root)))))))
 
 (defcustom ai-issue-claim-prompt
   (concat "Before going on, claim issue #%i, so it is clear who is working on "
@@ -3421,7 +3434,7 @@ shell's ai-pr and ai-issue do the same, with AI_RESUME_PROMPT."
   :type 'string
   :group 'tools)
 
-(defun ai-gh--start (agent start worktree text &optional again)
+(defun ai-gh--start (agent start worktree text &optional again fresh)
   "Start AGENT in WORKTREE and ask it for TEXT once it is waiting.
 
 START is called with the worktree and returns the agent's eat buffer.
@@ -3434,9 +3447,10 @@ instead.
 A claude that is not running there, but has had a conversation there
 before, picks that one back up: START is called with the switches
 \(\"--continue\"), and it is asked for `ai-resume-prompt' -- and for what
-AGAIN returns, if anything -- rather than TEXT."
+AGAIN returns, if anything -- rather than TEXT.  Not when FRESH is
+non-nil: then it starts a new conversation, and is asked for TEXT."
   (let* ((running (ai-tmux--session-for-directory agent worktree))
-         (resume (and (not running) (equal agent "claude")
+         (resume (and (not fresh) (not running) (equal agent "claude")
                       (equal (ai-ask--call "ai_ask_claude_history"
                                            (directory-file-name worktree))
                              '("yes"))))
@@ -3684,10 +3698,18 @@ See `ai-gh--start'."
        (host
         (ai-gh--start-remote host "issue" number text))
        (t
-        (ai-gh--start agent start (ai-issue--worktree number)
-                      (ai-gh--text text (apply-partially #'ai-issue--prompt agent)
-                                   number)
-                      (apply-partially #'ai-issue--claim number)))))))
+        ;; A CI tier issue is sorted afresh each time, and an agent at work
+        ;; on it is asked to sort it again.
+        (let ((ci (ai-issue--ci-prompt number)))
+          (ai-gh--start agent start (ai-issue--worktree number)
+                        (ai-gh--text text (if ci
+                                              (lambda (_) ci)
+                                            (apply-partially #'ai-issue--prompt agent))
+                                     number)
+                        (if ci
+                            (lambda () ci)
+                          (apply-partially #'ai-issue--claim number))
+                        ci)))))))
 
 ;;;; Claude
 

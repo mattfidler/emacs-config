@@ -19,6 +19,9 @@
 #   AI_AGY_OUT_UNTIL, AI_CODEX_OUT_UNTIL, AI_KILO_OUT_UNTIL, AI_OPUS_OUT_UNTIL
 #                   the date that reviewer's credits come back (YYYY-MM-DD, or
 #                   anything `date -d' reads); it is passed over until then
+#   AI_CI_LABELS    the labels of a CI tier issue, as a regex (^ci-main-failure)
+#   AI_CI_ISSUE_PROMPT what an agent on a CI tier issue is asked (see
+#                   ai_ask_issue_ci_prompt)
 #   AI_SEND_QUIET   seconds of stillness that mean the agent is waiting (3)
 #   AI_SEND_TIMEOUT seconds to wait for that before giving up (120)
 #   AI_HOSTS        the machines the agents are shared between, as ssh reaches
@@ -371,6 +374,32 @@ ai_ask_issue_mine() {
                                                and (.body | test($claim; "i")))
                         then "yes" else "no" end' 2>/dev/null)
     printf '%s\n' "${mine:-yes}"
+}
+
+# The labels GitHub Actions puts on the issue it opens when a CI tier fails on
+# the trunk (ci-main-failure-fast, ci-main-failure-full), as a regex.
+ai_ask_ci_labels=${AI_CI_LABELS:-'^ci-main-failure'}
+
+# What an agent on a CI tier issue -- issue NUMBER of the repository whose main
+# worktree is ROOT, labeled as ai_ask_ci_labels says -- is asked, for TOOL's
+# reviewer: not to fix it as one issue, but to sort each failing run posted on
+# it into its causes and give each cause an issue of its own, ending with a
+# comment whose "<!-- ci-triage: RUN ... -->" names the runs it sorted, which is
+# how ai-auto tells which are left.  Prints nothing when the issue is not one;
+# status 2 when it cannot tell (gh failing), so no caller takes a CI tier issue
+# for an ordinary one.  AI_CI_ISSUE_PROMPT overrides it (%i the issue, %t the
+# trunk).
+ai_ask_issue_ci_prompt() {
+    local root=$1 number=$2 trunk prompt labels
+    labels=$(cd "$root" && gh issue view "$number" --json labels 2>/dev/null) &&
+        [ -n "$labels" ] || return 2
+    jq -e --arg re "$ai_ask_ci_labels" 'any(.labels[]; .name | test($re))' \
+       >/dev/null 2>&1 <<<"$labels" || return 0
+    trunk=$(ai_ask_issue_target "$root")
+    prompt=${AI_CI_ISSUE_PROMPT:-"Issue #%i is a CI tier issue: GitHub Actions opened it when a CI tier failed on %t, comments on it with each failing run after that, and closes it on the next green run of that tier.  Do not fix it as one issue, do not claim it, and do not close it: reassess it instead.  Take each failing run posted on it, in the body or a comment, whose run ID no earlier <!-- ci-triage: ... --> line names.  For each, read the logs of every failed job (\`gh run view RUN --log-failed', \`gh run view --job JOB --log'), and sort the failures into their causes: one test failing on several platforms or R versions is one cause; a cancelled job is no failure of its own; a failure already sorted for an earlier run is the same cause.  For each cause: if an open issue is already on it (\`gh issue list --search ...'), comment there with the new runs it failed in, should they add anything; if a commit on origin/%t since the run's commit fixes it, say which; otherwise open an issue of its own for it (\`gh issue create'), without a ci-main-failure label, titled for the failure, and giving the failing test or step, the platforms and R versions it fails on, the runs and jobs it failed in as links, the error from the log, what you make of its cause, and that it comes from #%i.  Do not fix any of them here: each is left to an agent of its own.  Then read #%i again, and sort any failing run posted on it meanwhile the same way.  Then comment on #%i listing each cause and its issue (new, already open, or fixed by which commit), ending the comment with the line <!-- ci-triage: RUN RUN ... -->, naming the ID of each run you sorted, separated by spaces, and stop there"}
+    prompt=${prompt//%i/"$number"}
+    prompt=${prompt//%t/"$trunk"}
+    printf '%s\n' "$prompt"
 }
 
 # Whether claude has had a conversation in DIR before, as yes or no: whether

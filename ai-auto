@@ -67,6 +67,15 @@
 # issue closed, ends it.  The issue prompt asks the same of it, so it should
 # seldom need telling.
 #
+# A CI tier issue -- the one GitHub Actions opens when a CI tier fails on the
+# trunk and comments on with each failing run after (AI_CI_LABELS, see ai-ask)
+# -- is not fixed as one issue.  Whenever a failing run is posted on it with no
+# comment's "<!-- ci-triage: RUN ... -->" naming it, an agent is started on it
+# afresh, claimed or not, to sort each such run's failures into their causes
+# and give each cause an issue of its own, which agents of their own then fix;
+# its comment listing them, naming the runs it sorted so, finishes it until the
+# next failing run.
+#
 # An idle agent whose work is finished is ended, each pass, so it gives its
 # memory back: on an issue that is closed or has its pull request, or on a
 # pull request that is closed, merged, or reviewed with nothing left to fix.
@@ -358,6 +367,51 @@ single_task_filter='
     and (((.body // "") | test("(depends on|blocked by|blocked on) +(#|https://github.com/\\S+/issues/)[0-9]+"; "i")) | not)
   )'
 
+# Which issues of REPO, in the open-issue JSON ISSUES, are CI tier issues --
+# labeled as ai_ask_ci_labels says -- and which of those have a failing run
+# posted on them, in the body or a comment by GitHub Actions, that no comment's
+# "<!-- ci-triage: RUN ... -->" names as sorted: those are to be sorted again.
+# Sets ci_issue, and ci_pending to 1 for those, or to ? when gh cannot tell --
+# kept at work, but not started on.
+survey_ci() {
+    local repo=$1 issues=$2 n last
+    while IFS= read -r n; do
+        [ -n "$n" ] || continue
+        ci_issue[$repo#$n]=1
+        last=$(cd "$SRC/$repo" && gh issue view "$n" --json body,comments --jq '
+                 def runs: [scan("actions/runs/([0-9]+)")[0]];
+                 ([.body | runs[]]
+                  + [.comments[] | select(.author.login | test("github-actions"))
+                     | .body | runs[]] | unique) as $posted
+                 | ([.comments[] | select(.author.login | test("github-actions") | not)
+                     | .body | scan("ci-triage:([0-9 ]+)")[0]
+                     | splits(" +") | select(length > 0)] | unique) as $sorted
+                 | if ($posted - $sorted | length) > 0 then "pending" else "sorted" end' 2>/dev/null)
+        case $last in
+            pending) ci_pending[$repo#$n]=1 ;;
+            sorted)  ;;
+            *)       ci_pending[$repo#$n]='?' ;;
+        esac
+    done < <(jq -r --arg re "$ai_ask_ci_labels" \
+                '.[] | select(any(.labels[]; .name | test($re))) | .number' <<<"$issues")
+}
+
+# Whether issue N of the repository survey_repo is on still has work for an
+# agent: open, and with no pull request up from issue-<N> or a part of its
+# stack -- or, a CI tier issue, with a failing run to sort, or gh unable to
+# say it has none.  Reads the
+# caller's repo, issues and heads.
+issue_live() {
+    local n=$1
+    jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$issues" >/dev/null || return 1
+    if [ -n "${ci_issue[$repo#$n]-}" ]; then
+        [ -n "${ci_pending[$repo#$n]-}" ]
+        return
+    fi
+    ! jq -e --arg re "^issue-$n(-part[0-9]+)?\$" 'any(.[]; .headRefName | test($re))' \
+        <<<"$heads" >/dev/null
+}
+
 # ------------------------------------------------------------------ one pass
 
 declare -A busy_issues busy_prs busy_fixes     # repo -> count
@@ -369,6 +423,7 @@ declare -A standing                            # repo -> where its PRs stand
 declare -A held                                # repo -> "kind n" paused while idle
 declare -A worktrees                           # repo -> its worktrees, see survey_hosts
 declare -A paused_host                         # repo#kind#n -> machine it was paused on
+declare -A ci_issue ci_pending                 # repo#n -> 1: a CI tier issue; one with a run to sort
 declare -a down_hosts                          # machines that did not answer this pass
 declare -a logged_out                          # machines whose claude is not logged in
 declare -a emacs_stuck                         # machines whose Emacs daemon does not answer
@@ -685,6 +740,7 @@ survey_repo() {
     [ -n "$prs" ] || prs='[]'
     issues=$(cd "$root" && gh issue list --state open --limit 300 \
                  --json number,title,body,labels,createdAt 2>/dev/null) || issues='[]'
+    survey_ci "$repo" "$issues"
 
     # What is wrong with each reviewed pull request, for its fix agent; and
     # how many stand where, for --status.
@@ -725,10 +781,14 @@ survey_repo() {
                 continue
             fi
             # Finished once any pull request for it is on GitHub, open,
-            # merged or closed: from issue-<N>, or any part of its stack.
-            if jq -e --arg re "^issue-$n(-part[0-9]+)?\$" 'any(.[]; .headRefName | test($re))' \
-                  <<<"$heads" >/dev/null; then
-                finished issue "$repo" "$n" "$d" "$idle" "$host" "its pull request is up"
+            # merged or closed: from issue-<N>, or any part of its stack.  A
+            # CI tier issue, once each failing run on it is sorted.
+            if ! issue_live "$n"; then
+                if [ -n "${ci_issue[$repo#$n]-}" ]; then
+                    finished issue "$repo" "$n" "$d" "$idle" "$host" "its failing runs are sorted into issues"
+                else
+                    finished issue "$repo" "$n" "$d" "$idle" "$host" "its pull request is up"
+                fi
                 continue
             fi
             at_work issue "$repo" "$n" "$d" "$idle" "$host"
@@ -767,9 +827,7 @@ survey_repo() {
         # back up yourself, or its work is finished.
         if [ "$flag" = idle ]; then
             case $kind in
-                issue) jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$issues" >/dev/null &&
-                       ! jq -e --arg re "^issue-$n(-part[0-9]+)?\$" \
-                            'any(.[]; .headRefName | test($re))' <<<"$heads" >/dev/null ;;
+                issue) issue_live "$n" ;;
                 *)     jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$prs" >/dev/null ;;
             esac && wt_exists "$repo" "$dir" && { held[$repo]+="$kind $n"$'\n'; continue; }
             unpause "$repo" "$kind" "$n"
@@ -777,10 +835,7 @@ survey_repo() {
         fi
         case $kind in
             issue)
-                if wt_exists "$repo" "$dir" &&
-                   jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$issues" >/dev/null &&
-                   ! jq -e --arg re "^issue-$n(-part[0-9]+)?\$" \
-                        'any(.[]; .headRefName | test($re))' <<<"$heads" >/dev/null
+                if wt_exists "$repo" "$dir" && issue_live "$n"
                 then resume_issues+="$n"$'\t'"(resume)"$'\n'
                 else unpause "$repo" issue "$n"; fi ;;
             pr)
@@ -820,9 +875,9 @@ survey_repo() {
             grep -qx "issue $n" <<<"${held[$repo]}" && continue
             grep -q "^$n"$'\t' <<<"$resume_issues" && continue
             skipped "$repo" issue "$n" && continue
-            jq -e --argjson n "$n" 'any(.[]; .number == $n)' <<<"$issues" >/dev/null || continue
-            jq -e --arg re "^issue-$n(-part[0-9]+)?\$" 'any(.[]; .headRefName | test($re))' \
-               <<<"$heads" >/dev/null && continue
+            # A CI tier issue is sorted afresh, below.
+            [ -n "${ci_issue[$repo#$n]-}" ] && continue
+            issue_live "$n" || continue
             jq -e --argjson n "$n" 'index($n)' <<<"$claims" >/dev/null && continue
             resume_issues+="$n"$'\t'"(carry on)"$'\n'
         elif [[ $b =~ ^$repo-.*pr([0-9]+)$ ]]; then
@@ -843,11 +898,27 @@ survey_repo() {
             fi
         fi
     done <<<"$stalled"
-    cand_issues[$repo]=$resume_issues$(
+    # CI tier issues with a failing run to sort, first of all -- it is quick,
+    # and gives the other agents their issues -- worktree or none, and claimed
+    # or not: sorting one into issues of their own gets in no one's way.
+    local k ci_first=
+    for k in "${!ci_pending[@]}"; do
+        [ "${k%#*}" = "$repo" ] || continue
+        n=${k##*#}
+        [ "${ci_pending[$k]}" = 1 ] || continue
+        grep -q "^$n"$'\t' <<<"$resume_issues" && continue
+        grep -qx "issue $n" <<<"${held[$repo]}" && continue
+        skipped "$repo" issue "$n" && continue
+        d=$(wt_find "$repo" issue "$n") && d=${d#*$'\t'} && wt_running "$repo" "$d" && continue
+        ci_first+="$n"$'\t'"(sort its failing runs)"$'\n'
+    done
+    cand_issues[$repo]=$ci_first$resume_issues$(
         jq -r --argjson claims "$claims" --argjson heads "$heads" \
               --arg words "$SKIP_WORDS" --arg labels "$SKIP_LABELS" \
+              --arg ci "$ai_ask_ci_labels" \
               --argjson oldest "$oldest" "
             [ .[]
+              | select(any(.labels[]; .name | test(\$ci)) | not)
               | select(.number as \$n | \$claims | index(\$n) | not)
               | select(.number as \$n | any(\$heads[];
                     .headRefName | test(\"^issue-\(\$n)(-part[0-9]+)?\$\")) | not)
@@ -1116,7 +1187,8 @@ mail_needs_input() {
         # An issue agent asking whether to close its issue, or saying that is
         # what is left, is told to, with its reasons (answer_close), rather
         # than mailed about.
-        if [ "$st" = 0 ] && [ "$asks" != 2 ] && [ "$kind" = issue ] && asks_to_close "$screen"; then
+        if [ "$st" = 0 ] && [ "$asks" != 2 ] && [ "$kind" = issue ] &&
+           [ -z "${ci_issue[$repo#$n]-}" ] && asks_to_close "$screen"; then
             close_asks+=("$host"$'\t'"$d"$'\t'"$repo"$'\t'"$n"$'\t'"$(grep -qiE 'esc to cancel|to navigate' <<<"$screen" && echo 1 || echo 0)")
             continue
         fi
@@ -1341,11 +1413,14 @@ pr_worktree() {
 # is the model claude is started on (--model).
 start_here() {
     local repo=$1 kind=$2 number=$3 why=${4-} root=$SRC/$1 fn wt text elisp out try
-    local remote target keep_up call
+    local remote target keep_up call ci=
     case $kind in issue) fn=claude-issue ;; pr) fn=claude-pr ;; fix) fn=claude-fix ;; esac
     case $kind in
         issue)
             wt=$(issue_worktree "$root" "$number") || { printf '%s' "$wt"; return 2; }
+            # Not knowing would start the fix of a CI tier issue as one.
+            ci=$(ai_ask_issue_ci_prompt "$root" "$number") ||
+                { printf 'cannot tell from GitHub whether #%s is a CI tier issue' "$number"; return 1; }
             text="(format-spec ai-issue-prompt
                     \`((?i . $(el_str "$number"))
                       (?r . ,(ai-ask--reviewer \"claude\"))
@@ -1381,7 +1456,15 @@ start_here() {
     # request as AGAIN too: so a review agent still there, finished, is asked
     # for the fix rather than left be, and a claude picking up a conversation
     # had there is asked for it after settling what it left open.
+    # A CI tier issue is sorted afresh, in a new conversation: one had there
+    # before was on a failing run already sorted.
+    [ -n "$ci" ] && [ -z "${AI_AUTO_TEXT-}" ] && text=$(el_str "$ci")
+    [ -n "$ci" ] && kind=ci
     case $kind in
+        ci)  call="(let ((text $text))
+                     (ai-gh--start \"claude\" #'claude-code--start-buffer
+                                   $(el_str "$wt/") text
+                                   (apply-partially #'identity text) t))" ;;
         fix) call="(let ((text $text))
                      (ai-gh--start \"claude\" #'claude-code--start-buffer
                                    $(el_str "$wt/") text
@@ -1619,7 +1702,7 @@ pass() {
     full=0
     busy_lines=() idle_lines=() idle_agents=() finished_agents=()
     busy_issues=() busy_prs=() busy_fixes=() cand_issues=() cand_prs=() cand_fixes=()
-    fix_why=() fix_last=() standing=() held=() worktrees=() paused_host=() down_hosts=()
+    fix_why=() fix_last=() standing=() held=() worktrees=() paused_host=() down_hosts=() ci_issue=() ci_pending=()
     started_on=() logged_out=() emacs_stuck=() nudges=() limited_agents=() needs_input=() to_close=() close_asks=() limited_until=0 now=$(date +%s)
     local repo
     for repo in "${REPOS[@]}"; do survey_repo "$repo"; done

@@ -660,6 +660,20 @@ claude's auto mode to let them, `~/.claude/settings.json` needs
 `"Bash(gh issue close:*)"` and `"Bash(gh issue comment:*)"` in
 `permissions.allow`.
 
+A CI tier issue -- the `ci-main-failure-fast` or `ci-main-failure-full` one
+GitHub Actions opens when a tier fails on the trunk, comments on with each
+failing run after, and closes on the next green run (`AI_CI_LABELS`) -- is not
+fixed as one issue.  `claude-issue` on one, and `ai-auto` whenever a failing
+run is posted on one that no `<!-- ci-triage: RUN ... -->` comment names, start an
+agent on it afresh, claimed or not, asked to sort each such run's failures
+into their causes and give each cause an issue of its own (or add the run to
+the open issue already on it), which agents of their own then fix like any
+other.  Its comment on the CI tier issue listing them, ending in
+`<!-- ci-triage: RUN ... -->` with the runs it sorted, finishes it until the
+next failing run
+(`ai_ask_issue_ci_prompt` in `ai-ask`; `AI_CI_ISSUE_PROMPT`).  It needs
+`"Bash(gh issue create:*)"` in `permissions.allow` too.
+
 Each pass also asks `claude auth status` on each machine.  Nothing is started
 on one where claude is not logged in -- an agent there would only stop at
 "Please run /login" -- and you are mailed about it once.  Once it is logged in

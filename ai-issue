@@ -30,6 +30,12 @@
 # then carry on with the fix.  Agent args
 # only reach an agent that is starting, so they are ignored then.
 #
+# A CI tier issue -- the one GitHub Actions opens when a CI tier fails on the
+# trunk, and comments on with each failing run after (AI_CI_LABELS) -- is not
+# fixed as one issue: the agent sorts each failing run's failures into their
+# causes and gives each cause an issue of its own (see ai_ask_issue_ci_prompt
+# in ai-ask), in a fresh conversation each time, or asked of the agent at work.
+#
 # Before starting on one that has no agent at work on it here, the other
 # machines of AI_HOSTS are asked whether they have it: an agent's tmux session
 # named for it, or its worktree.  If one has, that is said, and it is started
@@ -198,12 +204,23 @@ export "${prefix}_TMUX_SESSION=$session"
 claim=${AI_ISSUE_CLAIM_PROMPT:-"Before going on, claim issue #%i, so it is clear who is working on it: assign yourself (\`gh issue edit %i --add-assignee @me') if you can, and comment on the issue that you are working on it"}
 claim=${claim//%i/"$issue"}
 
+# A CI tier issue is not fixed but sorted into issues of its own, once for
+# each failing run posted on it; see ai_ask_issue_ci_prompt.
+ci_prompt=$(ai_ask_issue_ci_prompt "$root" "$issue") || {
+    printf '%s-issue: cannot tell from GitHub whether #%s is a CI tier issue\n' "$tool" "$issue" >&2
+    exit 1
+}
+
 # An agent already at work is left to get on with it -- unless the issue is not
 # claimed yet, as one started before claiming was asked for has not: then it is
-# asked to do just that.
+# asked to do just that.  On a CI tier issue it is asked to sort it again.
 if tmux -L "$socket" has-session -t "=$session" 2>/dev/null; then
     [ $# -eq 0 ] || printf '%s-issue: agent args ignored\n' "$tool" >&2
-    if [ "$(ai_ask_issue_mine "$root" "$issue")" = no ]; then
+    if [ -n "$ci_prompt" ]; then
+        printf '%s is already working in %s; asking it to sort #%s again\n' \
+               "$tool" "$worktree" "$issue" >&2
+        ai_ask_when_ready "$socket" "$session" "$ci_prompt" "issue #$issue" || exit
+    elif [ "$(ai_ask_issue_mine "$root" "$issue")" = no ]; then
         printf '%s is already working in %s; asking it to claim #%s\n' \
                "$tool" "$worktree" "$issue" >&2
         ai_ask_when_ready "$socket" "$session" "$claim" "claiming #$issue" || exit
@@ -216,8 +233,11 @@ fi
 # A claude that has worked here before, and was left part way -- perhaps on a
 # question it asked, or a problem it raised -- picks that conversation back up
 # and settles it first, rather than starting the fix over; and claims the issue,
-# should it not have yet.
-if [ "$tool" = claude ] && [ "$(ai_ask_claude_history "$worktree")" = yes ]; then
+# should it not have yet.  Not on a CI tier issue: each sorting is a job of
+# its own, started afresh.
+if [ -n "$ci_prompt" ]; then
+    prompt=$ci_prompt
+elif [ "$tool" = claude ] && [ "$(ai_ask_claude_history "$worktree")" = yes ]; then
     set -- --continue "$@"
     prompt=${AI_RESUME_PROMPT:-"This conversation was left off part way.  Before posting anything more to GitHub, look back over it for questions you asked me and problems you raised that were never answered or settled: settle the ones you can, and ask me again about the rest and wait for my answer.  Then carry on with the job you were given, from where you left off rather than starting over"}
     [ "$(ai_ask_issue_mine "$root" "$issue")" = yes ] ||
