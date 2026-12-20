@@ -1532,10 +1532,19 @@ task_text() {
     local repo=$1 kind=$2 number=$3 why=${4-} head body
     case $kind in
         issue)
-            head="GitHub issue #$number of $repo, for an agent to fix and open a pull request for."
-            body=$(cd "$SRC/$repo" && gh issue view "$number" --json title,body,labels,comments --jq '
+            # A CI tier issue's agent sorts its failing runs into issues of
+            # their own, rather than fixing it (ai_ask_issue_ci_prompt).
+            body=$(cd "$SRC/$repo" && gh issue view "$number" --json title,body,labels,comments 2>/dev/null |
+                       jq -r --arg ci "$ai_ask_ci_labels" '
+                (if any(.labels[]; .name | test($ci)) then "ci" else "fix" end) + "\n" +
                 "Title: \(.title)\nLabels: \([.labels[].name] | join(", "))\n\n\(.body)\n\n" +
-                "Last comments:\n" + ([.comments[-5:][] | .body] | join("\n---\n"))' 2>/dev/null) ;;
+                "Last comments:\n" + ([.comments[-5:][] | .body] | join("\n---\n"))' 2>/dev/null)
+            if [ "${body%%$'\n'*}" = ci ]; then
+                head="GitHub issue #$number of $repo, opened by CI when a test tier failed on the trunk, for an agent to sort: read the logs of each failing run posted on it, sort the failures into their causes, and open an issue for each cause -- not to fix any of them."
+            else
+                head="GitHub issue #$number of $repo, for an agent to fix and open a pull request for."
+            fi
+            [ -z "$body" ] || body=${body#*$'\n'} ;;
         pr|fix)
             if [ "$kind" = pr ]; then
                 head="GitHub pull request #$number of $repo, for an agent to review and fix what it finds."
