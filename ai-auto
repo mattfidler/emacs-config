@@ -73,6 +73,17 @@
 # Its worktree, branch and conversation are kept.  One that is still busy is
 # left to finish.
 #
+# Each agent runs on a model chosen for how hard its task is: before it is
+# started, AI_AUTO_CLASSIFIER (Claude Haiku) reads the issue -- or the pull
+# request, its size and files, and for a fix what is wrong with it -- and says
+# whether it is high, medium or low complexity, and the agent is started with
+# --model AI_AUTO_MODEL_HIGH (opus), AI_AUTO_MODEL_MEDIUM (sonnet) or
+# AI_AUTO_MODEL_LOW (haiku).  What it says is kept (AI_AUTO_COMPLEXITY), so each
+# task is asked about once -- a fix once for each set of things wrong with it;
+# one it could not tell, or whose issue or pull request GitHub did not give, is
+# AI_AUTO_COMPLEXITY_DEFAULT (high).  An agent already running where it is
+# started keeps the model it has, and is handed the work as before.
+#
 # Which issues are taken: open ones with no worktree yet that no one else is
 # on (see ai_ask_issue_claims in ai-ask), with no pull request from issue-<N>,
 # that ask for one task.  An issue is left alone as triage or tracking when
@@ -140,7 +151,8 @@
 #       --loop [MIN]   keep going, a pass every MIN minutes (default 15)
 #       --pop          show each agent's buffer in Emacs as it starts
 #                      (default: started in the background, windows untouched)
-#   -n, --dry-run      say what would be started; start nothing
+#   -n, --dry-run      say what would be started, and on which model; start
+#                      nothing (it does judge, and keep, the tasks' complexity)
 #       --status       list the agents at work, the pull requests of each
 #                      repository by where they stand, and what is next; start
 #                      nothing
@@ -171,6 +183,17 @@
 #   AI_AUTO_HOME         the machine ai-auto runs on, keeping its state there: run
 #                        on any other, it runs itself there over ssh
 #                        (default 192.168.1.7, dev1; empty to run anywhere)
+#   AI_AUTO_MODEL_HIGH   claude's --model for a task of high complexity (default opus)
+#   AI_AUTO_MODEL_MEDIUM ... of medium complexity (default sonnet)
+#   AI_AUTO_MODEL_LOW    ... of low complexity (default haiku); any of the three
+#                        empty: claude's own default model
+#   AI_AUTO_CLASSIFIER   the model that judges a task's complexity (default haiku;
+#                        empty to judge none, and start every agent on claude's
+#                        own default model)
+#   AI_AUTO_COMPLEXITY   the complexity of each task, once judged
+#                        (default ~/.cache/ai-auto.complexity)
+#   AI_AUTO_COMPLEXITY_DEFAULT  the complexity of a task that could not be
+#                        judged (default high)
 #   AI_HOSTS             the machines the agents are shared between (see ai-ask)
 #   AI_HOST_NAMES        what to call them, "host=name ..."
 #                        (default "192.168.1.193=sys76 192.168.1.7=dev1")
@@ -203,6 +226,12 @@ FIXED=${AI_AUTO_FIXED:-$HOME/.cache/ai-auto.fixed}
 CLAIM_DAYS=${AI_AUTO_CLAIM_DAYS:-14}
 FIX_ON=$(printf '%s\n' ${AI_AUTO_FIX_ON:-conflicts ci changes} | jq -R . | jq -sc .)
 AGENT=claude
+COMPLEXITY=${AI_AUTO_COMPLEXITY:-$HOME/.cache/ai-auto.complexity}
+CLASSIFIER=${AI_AUTO_CLASSIFIER-haiku}
+COMPLEXITY_DEFAULT=${AI_AUTO_COMPLEXITY_DEFAULT:-high}
+declare -A MODEL_FOR=([high]=${AI_AUTO_MODEL_HIGH-opus}
+                      [medium]=${AI_AUTO_MODEL_MEDIUM-sonnet}
+                      [low]=${AI_AUTO_MODEL_LOW-haiku})
 
 idle_limit=${AI_AUTO_IDLE:-30} close_idle=${AI_AUTO_CLOSE_IDLE:-1440} max_issues= max_prs= max_fixes= per_repo=1 oldest=0 loop=0 interval=15
 pop=0 dry=0 status=0 stop=0 mem_limit=${AI_AUTO_MEM:-75}
@@ -1308,7 +1337,8 @@ pr_worktree() {
 # at a time, and a C-g in that time would cut it off.  Prints the worktree it
 # started in; or, failing, the reason, with status 2 when it is worth passing
 # over for a day (no worktree could be made) and 1 otherwise.  --start-here
-# runs this, for an ai-auto on another machine.
+# runs this, for an ai-auto on another machine.  AI_AUTO_START_MODEL, when set,
+# is the model claude is started on (--model).
 start_here() {
     local repo=$1 kind=$2 number=$3 why=${4-} root=$SRC/$1 fn wt text elisp out try
     local remote target keep_up call
@@ -1369,7 +1399,19 @@ start_here() {
     # and agents, or the Emacs that sent it here has asked already.
     # AI_AUTO_CLAIMS_ASKED: claude-issue on another machine has already asked
     # whether to start on an issue someone else has claimed, and been told to.
-    elisp="(let ((default-directory $(el_str "$root/"))
+    # claude's --model, for how hard the task is (see complexity).
+    # Only for a claude that is starting: claude-tmux takes any switch as asking
+    # for a new session, so one given where a claude is already running would
+    # start a second beside it rather than hand the work to that one.
+    local switches=claude-code-program-switches
+    [ -n "${AI_AUTO_START_MODEL-}" ] &&
+        switches="(if (ai-tmux--session-for-directory \"claude\" $(el_str "$wt/"))
+                      claude-code-program-switches
+                    (append claude-code-program-switches (list \"--model\" $(el_str "$AI_AUTO_START_MODEL"))))"
+    elisp="(progn
+           (require 'claude-code)
+           (let ((default-directory $(el_str "$root/"))
+                 (claude-code-program-switches $switches)
                  (ai-gh-place-on-freest nil)
                  (inhibit-interaction t)
                  (ai-gh--elsewhere-checked t)
@@ -1378,7 +1420,7 @@ start_here() {
                         ((symbol-function 'y-or-n-p) (lambda (&rest _) nil)))
                 ($( [ "$pop" = 1 ] && echo progn || echo save-window-excursion )
                   $call))
-              t)"
+              t))"
     for try in 1 2; do
         if out=$(timeout 300 emacsclient --eval "$elisp" 2>&1 9>&-); then
             printf '%s' "$wt"
@@ -1390,6 +1432,63 @@ start_here() {
     done
     printf '%s' "$out"
     return 1
+}
+
+# What the classifier is asked, with the task after it.
+CLASSIFY_PROMPT='How complex is the task below, for an AI coding agent working in the repository?
+- high: hard to get right: design decisions, numerical or statistical subtlety, changes across many files or deep in the internals, hard-to-find bugs, a large pull request to review.
+- medium: a clear task of some size: a contained bug fix or feature touching a few files, with tests; a modest pull request.
+- low: small and mechanical: a typo, documentation, a one-line fix, a version bump, a merge conflict or lint failure easily resolved, a tiny pull request.
+Answer with one word: high, medium or low.
+
+The task:'
+
+# What a task is, for the classifier: KIND (issue, pr or fix) NUMBER of REPO,
+# from GitHub, cut short; for a fix, WHY is what is wrong with it.
+task_text() {
+    local repo=$1 kind=$2 number=$3 why=${4-} head body
+    case $kind in
+        issue)
+            head="GitHub issue #$number of $repo, for an agent to fix and open a pull request for."
+            body=$(cd "$SRC/$repo" && gh issue view "$number" --json title,body,labels,comments --jq '
+                "Title: \(.title)\nLabels: \([.labels[].name] | join(", "))\n\n\(.body)\n\n" +
+                "Last comments:\n" + ([.comments[-5:][] | .body] | join("\n---\n"))' 2>/dev/null) ;;
+        pr|fix)
+            if [ "$kind" = pr ]; then
+                head="GitHub pull request #$number of $repo, for an agent to review and fix what it finds."
+            else
+                head="GitHub pull request #$number of $repo, for an agent to fix: $(why_words "$why")."
+            fi
+            body=$(cd "$SRC/$repo" && gh pr view "$number" --json title,body,additions,deletions,changedFiles,files --jq '
+                "Title: \(.title)\n+\(.additions) -\(.deletions) lines in \(.changedFiles) files:\n" +
+                ([.files[:60][] | "  \(.path) +\(.additions) -\(.deletions)"] | join("\n")) +
+                "\n\n\(.body)"' 2>/dev/null) ;;
+        *) return 1 ;;
+    esac
+    [ -n "$body" ] || return 1
+    printf '%s\n\n%s\n' "$head" "$body" | head -c 12000
+}
+
+# The complexity of KIND NUMBER of REPO -- high, medium or low -- as
+# CLASSIFIER judges it, once (kept in COMPLEXITY); for a fix, WHY is what is
+# wrong with it.  Prints nothing when there is no CLASSIFIER, and
+# COMPLEXITY_DEFAULT when it could not tell.
+complexity() {
+    local repo=$1 kind=$2 number=$3 why=${4-} level text key=$2
+    [ -n "$CLASSIFIER" ] || return 0
+    # A fix is judged again for each new set of things wrong with it.
+    [ "$kind" = fix ] && key=fix:${why// /}
+    level=$(awk -v r="$repo" -v k="$key" -v n="$number" \
+                '$1 == r && $2 == k && $3 == n { l = $4 } END { print l }' "$COMPLEXITY" 2>/dev/null)
+    if [ -z "$level" ] && text=$(task_text "$repo" "$kind" "$number" "$why") && [ -n "$text" ]; then
+        level=$(cd "${XDG_RUNTIME_DIR:-/tmp}" &&
+                printf '%s\n\n%s\n' "$CLASSIFY_PROMPT" "$text" |
+                    timeout 180 claude -p --model "$CLASSIFIER" --tools "" --no-session-persistence \
+                        --setting-sources "" --strict-mcp-config 2>/dev/null |
+                    grep -oiE '\b(high|medium|low)\b' | head -n1 | tr '[:upper:]' '[:lower:]')
+        [ -n "$level" ] && printf '%s %s %s %s\n' "$repo" "$key" "$number" "$level" >>"$COMPLEXITY"
+    fi
+    printf '%s' "${level:-$COMPLEXITY_DEFAULT}"
 }
 
 # Start claude on KIND NUMBER of REPO, on the machine `place' picks: here, or
@@ -1415,16 +1514,22 @@ start() {
            return 1 ;;
     esac
     started_on[$host]=$(( ${started_on[$host]:-0} + 1 ))
+    local level model= on
+    level=$(complexity "$repo" "$kind" "$number" "$why")
+    [ -n "$level" ] && model=${MODEL_FOR[$level]-}
+    on=${level:+, $level complexity${model:+: $model}}
     if [ "$dry" = 1 ]; then
-        say "would start: $fn $repo#$number on $(host_name "$host") (memory ${used}%)"
+        say "would start: $fn $repo#$number on $(host_name "$host") (memory ${used}%$on)"
         return 0
     fi
+    [ -n "$level" ] && note "$fn $repo#$number is of $level complexity: ${model:-the default model}"
+
     # Only the last line is the worktree, or why not: whatever else a login
     # on the other machine prints is not to go in the log.
     if ai_ask_host_here "$host"; then
-        out=$(start_here "$repo" "$kind" "$number" "$why")
+        out=$(AI_AUTO_START_MODEL=$model start_here "$repo" "$kind" "$number" "$why")
     else
-        out=$(ai_ask_on "$host" 700 "ai-auto --start-here $(printf '%q ' "$repo" "$kind" "$number" "$why")" 2>/dev/null)
+        out=$(ai_ask_on "$host" 700 "AI_AUTO_START_MODEL=$(printf '%q' "$model") ai-auto --start-here $(printf '%q ' "$repo" "$kind" "$number" "$why")" 2>/dev/null)
     fi
     status=$?
     out=$(tail -n1 <<<"$out")

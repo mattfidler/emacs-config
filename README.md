@@ -585,6 +585,19 @@ requests near the end of the line go first without holding the rest back.  `--st
 repository's open pull requests by where they stand: draft, to review, to fix
 (by what is wrong), and reviewed and clean.
 
+Each agent is started on a model fit for how hard its task is.  Before it
+starts, Claude Haiku (`AI_AUTO_CLASSIFIER`) reads the issue, or the pull
+request with its size and files (and, for a fix, what is wrong with it), and
+judges it high, medium or low complexity (a fix once for each set of things
+wrong with it): high runs on Opus
+(`AI_AUTO_MODEL_HIGH`), medium on Sonnet (`AI_AUTO_MODEL_MEDIUM`), low on Haiku
+(`AI_AUTO_MODEL_LOW`).  Each task is judged once (`~/.cache/ai-auto.complexity`,
+which you can edit to overrule it); one that could not be judged counts as high
+(`AI_AUTO_COMPLEXITY_DEFAULT`).  `AI_AUTO_CLASSIFIER=` turns this off, and every
+agent gets claude's default model.  An agent already running where one is
+started keeps the model it has.  `ai-auto -n` shows the model each would get,
+judging (and keeping) the complexity of each it would start.
+
 An issue's agent is done once a pull request for it -- from `issue-<N>` or any
 `issue-<N>-part<K>` -- is on GitHub, and a pull request's once you have a review
 of it newer than its last commit; that is where `ai-issue-prompt` and
