@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+# ai-summary -- the issues whose work is ready for you to look over by hand:
+# every check passing and reviewed.  Written as a web page, and opened in your
+# browser.
+#
+# GitHub keeps the checks and the reviews on pull requests, so an issue goes by
+# the open ones for it: those that close it, or are from issue-<N> or
+# issue-<N>-part<K>, as ai-issue names them.  A pull request is ready when it
+# is not a draft, every check on its last commit has passed (one with no checks
+# has not), someone has reviewed it, however long ago -- a person's login, your
+# agents' included, not a bot's -- and no reviewer is still asking for changes.
+# The page has, each with its description, review, checks and files to unfold:
+#
+#   - the issues with every open pull request ready,
+#   - the issues with some of them ready -- part of a stack -- and what the
+#     others are waiting for,
+#   - the pull requests that are ready but are for no issue, and
+#   - last, those that would be ready but have no review yet.
+#
+# Merge conflicts do not hold one back, but are marked.  It only reads from
+# GitHub.  A repository it could not read is named on the page and the exit
+# status is 1, so that a short list is not taken for all there is.
+#
+# Usage: ai-summary [-n] [REPO...]
+#   REPO            repositories under AI_AUTO_SRC, rather than AI_AUTO_REPOS
+#   -n, --no-open   write the page and print where it is; do not open it
+#   -h, --help
+#
+# Environment:
+#   AI_AUTO_REPOS      the repositories (default "nlmixr2est rxode2 rxode2lincmt")
+#   AI_AUTO_SRC        where they are checked out (default ~/src)
+#   AI_SUMMARY_FILE    the page (default ~/.cache/ai-summary.html)
+#   AI_SUMMARY_VIEWER  the command that opens it (default xdg-open)
+#
+# Needs: gh, logged in, and jq.
+
+set -uo pipefail
+
+PROG=${0##*/}
+SRC=${AI_AUTO_SRC:-$HOME/src}
+OUT=${AI_SUMMARY_FILE:-$HOME/.cache/ai-summary.html}
+VIEWER=${AI_SUMMARY_VIEWER:-xdg-open}
+CHUNK=10        # pull requests, or issues, to a query: more and GitHub times out
+
+warn() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+die()  { warn "$*"; exit 1; }
+
+open=1 repos=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        -n|--no-open) open=0 ;;
+        -h|--help)    sed -n '2,/^$/{s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
+        -*)           die "unknown option $1 (see --help)" ;;
+        *)            repos+=("$1") ;;
+    esac
+    shift
+done
+[ ${#repos[@]} -gt 0 ] ||
+    read -r -a repos <<<"${AI_AUTO_REPOS:-nlmixr2est rxode2 rxode2lincmt}"
+
+for cmd in gh jq; do
+    command -v "$cmd" >/dev/null 2>&1 || die "$cmd is not installed"
+done
+
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$tmp"' EXIT
+
+# Every open pull request, with only what tells where it stands: asking for the
+# text of them all is slow.
+# shellcheck disable=SC2016
+list_query='
+  query($owner: String!, $name: String!, $endCursor: String) {
+    repository(owner: $owner, name: $name) {
+      pullRequests(states: OPEN, first: 50, after: $endCursor,
+                   orderBy: {field: CREATED_AT, direction: DESC}) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          number url title isDraft headRefName baseRefName mergeable
+          author { login }
+          closingIssuesReferences(first: 10) { nodes { number url title } }
+          commits(last: 1) { nodes { commit {
+            statusCheckRollup { state } } } }
+          reviews(last: 50) { nodes { state submittedAt author { login __typename } } }
+        }
+      }
+    }
+  }'
+
+# Those pages as an array of pull requests, each with where it stands.
+# shellcheck disable=SC2016
+list_filter='
+  [ .[].data.repository.pullRequests.nodes[]
+    | (.commits.nodes[0].commit.statusCheckRollup.state // "NONE") as $ci
+    | [ .reviews.nodes[]
+        | select(.author.__typename == "User"
+                 and (.state | IN("APPROVED", "COMMENTED", "CHANGES_REQUESTED"))) ] as $reviews
+    # As GitHub does, a comment leaves what its reviewer last asked for standing.
+    | ([ .reviews.nodes[]
+         | select(.state | IN("APPROVED", "CHANGES_REQUESTED", "DISMISSED")) ]
+       | group_by(.author.login)
+       | map(max_by(.submittedAt) | select(.state == "CHANGES_REQUESTED") | .author.login)
+      ) as $changes
+    | ( [ .closingIssuesReferences.nodes[] ]
+        + [ .headRefName | capture("^issue-(?<n>[0-9]+)(-part[0-9]+)?$")
+            | (.n | tonumber) as $n
+            | {number: $n, title: "", url: "https://github.com/\($slug)/issues/\($n)"} ]
+        | group_by(.url) | map(max_by(.title)) ) as $issues
+    | { repo: $repo, slug: $slug, number, url, title, head: .headRefName,
+        base: .baseRefName, author: (.author.login // "ghost"),
+        conflicts: (.mergeable == "CONFLICTING"), issues: $issues,
+        waiting: [ (if .isDraft then "a draft" else empty end),
+                   (if $ci == "SUCCESS" then empty
+                    elif $ci == "NONE" then "no checks"
+                    elif $ci == "FAILURE" or $ci == "ERROR" then "checks failing"
+                    else "checks running" end),
+                   (if $changes != [] then "changes asked for by \($changes | join(", "))"
+                    else empty end),
+                   (if $reviews == [] then "not reviewed" else empty end) ] } ]'
+
+# Ask GitHub for the FIELDS of each of NUMBERS, KIND (issue or pullRequest)s of
+# SLUG, CHUNK at a time and all at once, into files $tmp/text.*.
+fetch_text() {
+    local slug=$1 kind=$2 fields=$3 query i n
+    shift 3
+    for (( i = 1; i <= $#; i += CHUNK )); do
+        query=
+        for n in "${@:i:CHUNK}"; do
+            query+=" n$n: $kind(number: $n) { url $fields }"
+        done
+        (
+            f=$tmp/text.${slug//\//.}.$kind.$i
+            # One number that is no issue fails the query, but the rest of the
+            # answer is still there: so go by the answer, not the status of gh.
+            gh api graphql -F owner="${slug%/*}" -F name="${slug#*/}" -f query="
+              query(\$owner: String!, \$name: String!) {
+                repository(owner: \$owner, name: \$name) { $query } }" \
+               >"$f" 2>"$f.err"
+            jq -e '.data.repository | objects' "$f" >/dev/null 2>&1 || rm -f -- "$f"
+            jq -e --arg kind "$kind" '
+                [.errors[]? | select($kind != "issue" or .type != "NOT_FOUND")] == []' \
+               "$f" >/dev/null 2>&1 ||
+                printf '%s: the text of some %ss could not be read\n' "$slug" "$kind" >"$f.failed"
+        ) &
+    done
+}
+
+survey() {
+    local repo=$1 slug nums
+    [ -d "$SRC/$repo" ] || { echo "$repo: no checkout at $SRC/$repo" >"$tmp/$repo.failed"; return; }
+    slug=$(cd "$SRC/$repo" && gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) &&
+        [ -n "$slug" ] &&
+        gh api graphql --paginate -F owner="${slug%/*}" -F name="${slug#*/}" \
+           -f query="$list_query" >"$tmp/$repo.raw" 2>/dev/null &&
+        jq -s --arg repo "$repo" --arg slug "$slug" "$list_filter" \
+           "$tmp/$repo.raw" >"$tmp/$repo.part" || {
+            echo "$repo: could not be read from GitHub, so nothing of it is listed" >"$tmp/$repo.failed"
+            return
+        }
+    mv -- "$tmp/$repo.part" "$tmp/$repo.prs"
+
+    # The text of the ones that will be on the page, and of their issues.
+    mapfile -t nums < <(jq -r '.[] | select(.waiting - ["not reviewed"] == [])
+                               | .number' "$tmp/$repo.prs")
+    fetch_text "$slug" pullRequest '
+        bodyHTML additions deletions changedFiles
+        files(first: 100) { nodes { path additions deletions } }
+        reviews(last: 50) { nodes { state submittedAt url bodyHTML author { login __typename } } }
+        commits(last: 1) { nodes { commit { statusCheckRollup {
+          contexts(first: 100) { totalCount nodes {
+            ... on CheckRun { name conclusion detailsUrl }
+            ... on StatusContext { context state targetUrl } } } } } } }' "${nums[@]}"
+    mapfile -t nums < <(jq -r --arg slug "$slug" '
+        [ .[] | select(.waiting == []) | .issues[]
+          | select(.url | startswith("https://github.com/\($slug)/issues/")) | .number ]
+        | unique[]' "$tmp/$repo.prs")
+    fetch_text "$slug" issue 'title state bodyHTML' "${nums[@]}"
+    wait
+}
+
+for repo in "${repos[@]}"; do
+    case $repo in */*|.*) die "$repo: name a repository under $SRC" ;; esac
+    survey "$repo" &
+done
+wait
+
+shopt -s nullglob
+failed=$(cat /dev/null "$tmp"/*.failed | sort -u)
+[ -z "$failed" ] || while IFS= read -r line; do warn "$line"; done <<<"$failed"
+cat /dev/null "$tmp"/*.prs  | jq -s 'add // []' >"$tmp/prs"
+cat /dev/null "$tmp"/text.*[0-9] |
+    jq -s '[.[].data.repository[] | objects | {key: .url, value: .}] | from_entries' >"$tmp/text"
+
+# shellcheck disable=SC2016
+page_filter='
+  def esc: tostring | @html;
+  def link($url; $text): "<a href=\"\($url | esc)\">\($text | esc)</a>";
+  def badge($class): "<span class=\"badge \($class)\">\(esc)</span>";
+  def fold($summary; $html): "<details><summary>\($summary)</summary><div class=\"text\">\($html)</div></details>";
+  def day: (. // "")[:16] | sub("T"; " ");
+
+  def files: "<ul class=\"files\">"
+    + ((.files.nodes // []) | map("<li><code>\(.path | esc)</code> <ins>+\(.additions)</ins> <del>&minus;\(.deletions)</del></li>") | join(""))
+    + (if .changedFiles > 100 then "<li>and \(.changedFiles - 100) more</li>" else "" end)
+    + "</ul>";
+
+  def checks: "<ul>"
+    + (map("<li>" + ((.detailsUrl // .targetUrl) as $u | (.name // .context // "?") as $n
+                     | if $u then link($u; $n) else ($n | esc) end)
+           + " \((.conclusion // .state // "") | ascii_downcase | esc)</li>") | join(""))
+    + "</ul>";
+
+  # A pull request: a line, and for one with its text, that to unfold.
+  def pr($issue): . as $pr | $text[0][.url] as $t
+    | "<article class=\"pr\"><h3>\(link(.url; "\(.repo)#\(.number)")) \(.title | esc)</h3><p class=\"meta\">"
+    + ([ (if .waiting == [] then "ready" | badge("ok") else .waiting[] | badge("wait") end),
+         (if .conflicts then "merge conflicts" | badge("bad") else empty end),
+         "<code>\(.head | esc)</code> into <code>\(.base | esc)</code>",
+         "by \(.author | esc)",
+         (if $issue then .issues[] | "for " + link(.url; "#\(.number)") else empty end),
+         link(.url + "/files"; "diff") ] | join(" "))
+    + "</p>"
+    + (if $t == null then "" else
+        fold("Description"; $t.bodyHTML)
+        + ([ ($t.reviews.nodes // [])[]
+             | select(.author.__typename == "User"
+                      and (.state | IN("APPROVED", "COMMENTED", "CHANGES_REQUESTED"))) ]
+           | (map(select(.bodyHTML != "")) | if . == [] then null else last end) // last
+           | if . == null then "" else
+               fold("Review by \(.author.login | esc), \(.submittedAt | day) UTC, \(.state | ascii_downcase | gsub("_"; " "))";
+                    (if .bodyHTML == "" then "<p>No summary; comments on the diff only.</p>" else .bodyHTML end)
+                    + "<p>\(link(.url; "On GitHub"))</p>") end)
+        + ($t.commits.nodes[0].commit.statusCheckRollup.contexts
+           | if . == null then "" else fold("\(.totalCount) checks"; (.nodes // []) | checks) end)
+        + fold("\($t.changedFiles) files, <ins>+\($t.additions)</ins> <del>&minus;\($t.deletions)</del>"; $t | files)
+       end)
+    + "</article>";
+
+  def issue: .issue as $i | $text[0][$i.url] as $t
+    | "<section class=\"issue\"><h2>\(link($i.url; "\($i.url | split("/")[-3])#\($i.number)")) \($t.title // $i.title | esc)"
+    + (if $t.state == "CLOSED" then " " + ("closed" | badge("wait")) else "" end) + "</h2>"
+    + (if ($t.bodyHTML // "") != "" then fold("The issue"; $t.bodyHTML) else "" end)
+    + (.prs | sort_by(.number) | map(pr(false)) | join("")) + "</section>";
+
+  def part($id; $title; $note; f): "<h1 id=\"\($id)\">\($title) (\(length))</h1><p class=\"note\">\($note)</p>"
+    + (if . == [] then "<p>None.</p>" else map(f) | join("") end);
+
+  $prs[0] as $all
+  | ([ $all[] | . as $pr | .issues[] | {issue: ., pr: $pr} ]
+     | group_by(.issue.url)
+     | map({issue: (map(.issue) | max_by(.title)), prs: map(.pr)})
+     | map(select(any(.prs[]; .waiting == [])))
+     | sort_by(.prs[0].repo, -.issue.number)) as $issues
+  | ($issues | map(select(all(.prs[]; .waiting == [])))) as $ready
+  | ($issues - $ready) as $some
+  | [ $all[] | select(.issues == [] and .waiting == []) ] as $loose
+  | [ $all[] | select(.waiting == ["not reviewed"]) ] as $unreviewed
+  | "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+  + "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src '\''none'\''; img-src https: data:; style-src '\''unsafe-inline'\''\">"
+  + "<meta name=\"viewport\" content=\"width=device-width\"><title>Ready to review by hand</title>"
+  + "<style>\($css)</style></head><body><nav>"
+  + "<a href=\"#issues\">\($ready | length) issues ready</a> "
+  + "<a href=\"#some\">\($some | length) partly</a> "
+  + "<a href=\"#loose\">\($loose | length) pull requests with no issue</a> "
+  + "<a href=\"#unreviewed\">\($unreviewed | length) with no review</a></nav>"
+  + "<p class=\"note\">As of \($now | esc), of \($all | length) open pull requests in \($repos | esc).</p>"
+  + (if $failed == "" then "" else "<pre class=\"failed\">Not everything could be read:\n\($failed | esc)</pre>" end)
+  + ($ready | part("issues"; "Issues ready"; "Every open pull request for them passes its checks and is reviewed."; issue))
+  + ($some | part("some"; "Issues partly ready"; "Some of their pull requests are ready; the others say what they wait for."; issue))
+  + ($loose | part("loose"; "Pull requests ready, with no issue"; "Passing and reviewed, but not linked to an issue."; pr(true)))
+  + ($unreviewed | part("unreviewed"; "Passing, with no review"; "Every check passes, but no one has reviewed them on GitHub."; pr(true)))
+  + "</body></html>"'
+
+css='
+:root { color-scheme: light dark; }
+body { font: 16px/1.5 system-ui, sans-serif; max-width: 60rem; margin: 0 auto; padding: 1rem; overflow-wrap: anywhere;
+       background: light-dark(#fff, #16181c); color: light-dark(#1f2328, #dfe3e8); }
+a { color: light-dark(#0757ba, #79b4ff); }
+nav { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; }
+h1 { font-size: 1.4rem; margin: 2.5rem 0 0; }
+h2 { font-size: 1.15rem; margin: 0 0 .5rem; }
+h3 { font-size: 1rem; margin: 0; }
+.note, .meta { color: light-dark(#59636e, #9aa4b0); margin: .25rem 0 .75rem; }
+.meta, summary { font-size: .9rem; }
+.issue, body > .pr { border-top: 1px solid light-dark(#d1d9e0, #3a4048); padding: 1rem 0; }
+.issue .pr { margin: 1rem 0 0 1.25rem; }
+.badge { border-radius: .25rem; padding: .1rem .4rem; }
+.ok { background: light-dark(#d3f3da, #17452a); color: light-dark(#0f5323, #a5ecb9); }
+.wait { background: light-dark(#fbeec2, #4a3b10); color: light-dark(#5e4300, #f2d98a); }
+.bad, .failed { background: light-dark(#ffdcd7, #5a1f1a); color: light-dark(#82130a, #ffc0b8); }
+.failed { padding: .75rem; white-space: pre-wrap; }
+summary { cursor: pointer; padding: .15rem 0; }
+.text { padding: .25rem 1rem; margin: .25rem 0 .75rem; background: light-dark(#f5f7f9, #1f2329); overflow-x: auto; }
+.text img { max-width: 100%; height: auto; }
+.text table { border-collapse: collapse; } .text td, .text th { border: 1px solid light-dark(#d1d9e0, #3a4048); padding: .25rem .5rem; }
+pre { overflow-x: auto; } code, pre { font-size: .875em; }
+ins { color: light-dark(#116329, #7ee09a); text-decoration: none; } del { color: light-dark(#a40e26, #ff9b93); text-decoration: none; }
+'
+
+mkdir -p -- "$(dirname -- "$OUT")"
+# Whole or not at all, and yours alone to read: a repository may be private.
+jq -rn --slurpfile prs "$tmp/prs" --slurpfile text "$tmp/text" --arg css "$css" \
+   --arg failed "$failed" --arg repos "${repos[*]}" --arg now "$(date '+%F %H:%M')" \
+   "$page_filter" >"$tmp/page" && install -m 600 -- "$tmp/page" "$OUT" ||
+    die "could not write $OUT"
+
+printf '%s\n' "$OUT"
+if [ "$open" -eq 1 ]; then
+    if [ "$VIEWER" = xdg-open ] && [ -z "${DISPLAY-}${WAYLAND_DISPLAY-}" ]; then
+        warn "no display to open it on; see the file above"
+    elif command -v "${VIEWER%% *}" >/dev/null 2>&1; then
+        # Unquoted, so it can have options.  On its own, as a browser this
+        # starts would otherwise hold the terminal, and close with it.
+        # shellcheck disable=SC2086
+        setsid -f $VIEWER "$OUT" >/dev/null 2>&1
+    else
+        warn "$VIEWER is not installed; see the file above"
+    fi
+fi
+[ -z "$failed" ]

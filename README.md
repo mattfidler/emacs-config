@@ -149,6 +149,7 @@ and `ai-idle`, look after the agents once they are running.
 | `ai-auto` | `~/.local/bin/ai-auto` | keeps both machines busy with claude agents fixing reviewed pull requests, reviewing pull requests and fixing issues in nlmixr2est, rxode2 and rxode2lincmt, as many as their memory and CPU have room for, starting new ones in Emacs as others finish, ending finished ones and pausing idle ones when memory is short |
 | `claude-review` | `~/.local/bin/claude-review` | starts claude reviewing the unclaimed pull requests of rxode2 and nlmixr2est, each on the machine with the most free |
 | `claude-resume` | `~/.local/bin/claude-resume` | picks back up the issues whose agent was ended before it opened a pull request, on the machine their work is on |
+| `ai-summary` | `~/.local/bin/ai-summary` | opens a page in your browser of the issues whose pull requests pass every check and are reviewed, for you to go over by hand |
 | `ai-mail` | `~/.local/bin/ai-mail` | mails you a subject and body through gmail, from whichever machine can read the app password; `ai-auto` mails the agents waiting on you with it |
 | `ai-sessions` | `~/.local/bin/ai-sessions` | keeps the cache of every machine's agent sessions that `C-x b` lists, rewritten by tmux hooks as sessions come and go |
 | `ai-idle` | `~/.local/bin/ai-idle` | lists the agents whose screens have gone still -- finished, or waiting on you -- longest idle first |
@@ -766,6 +767,19 @@ a directory that has been removed, or with its program exited -- idle or not, si
 to go back to and they only take up the machine (`--keep-dead` leaves them);
 `ai-idle --prune` does only that, and `ai-tmux-list`, `ai-tmux-switch` and
 `ai-idle` in Emacs run it on each machine every time they list the sessions.
+
+### Reviewing by hand: `ai-summary`
+
+`ai-summary` opens a page in your browser (`AI_SUMMARY_VIEWER`, `xdg-open` by
+default) of what is ready for you to look over: the issues of `AI_AUTO_REPOS`
+whose open pull requests all pass every check and have a review, of any age, by
+a person's login -- your agents' included, a bot's not -- with no one still
+asking for changes.  Below those are the issues with only part of their stack
+ready, the ready pull requests that are for no issue, and last those that pass
+every check but have no review yet.  Each unfolds to its
+description, review, checks and files, and links to its diff; merge conflicts
+are marked.  `ai-summary rxode2` looks at that repository alone, and `-n` only
+writes the page, `~/.cache/ai-summary.html`, and prints where it is.
 
 ### Cleaning up worktrees
 
